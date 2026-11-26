@@ -35,7 +35,7 @@ local function stub_events(queue)
                     if autocmd.group_name then groups[autocmd.group_name] = true end
                 end
             end
-            table.insert(chain, 1, { event = event, buffer = buf, exclude = groups, data = data })
+            table.insert(chain, 1, { event = event, buf = buf, exclude = groups, data = data })
             data = nil
             event = event_triggers[event]
         end
@@ -52,15 +52,16 @@ local function stub_events(queue)
                 local chain = (event_name or event) ~= "User" and get_event_chain(ev.event, ev.buf, ev.data) or {}
                 for _, spec in ipairs(event_specs) do load_plugin(spec) end
                 for _, opts in ipairs(chain) do
+                    local replay = { buf = opts.buf, modeline = false, data = opts.data }
                     if next(opts.exclude) == nil then
-                        vim.api.nvim_exec_autocmds(opts.event, { buffer = opts.buffer, modeline = false, data = opts.data })
+                        vim.api.nvim_exec_autocmds(opts.event, replay)
                     else
-                        local done = {}
                         for _, autocmd in ipairs(vim.api.nvim_get_autocmds({ event = opts.event })) do
-                            local id = autocmd.event .. ":" .. (autocmd.group or "")
-                            if autocmd.group and not done[id] and not opts.exclude[autocmd.group_name] then
-                                done[id] = true
-                                vim.api.nvim_exec_autocmds(opts.event, { buffer = opts.buffer, group = autocmd.group_name, modeline = false, data = opts.data })
+                            local group = autocmd.group_name
+                            if group and not opts.exclude[group] then
+                                opts.exclude[group] = true
+                                replay.group = group
+                                vim.api.nvim_exec_autocmds(opts.event, replay)
                             end
                         end
                     end
@@ -151,11 +152,10 @@ function M.setup()
     for _, spec in ipairs(load_queue) do load_plugin(spec, true) end
     build_queue = nil
 
-    vim.api.nvim_create_user_command("PackDelete", function(ev) -- PackDelete: clean; PackDelete!: remove optional plugins; PackDelete <name>: remove given plugin
-        if ev.args ~= "" then return vim.pack.del({ ev.args }, { force = true }) end
+    vim.api.nvim_create_user_command("PackDelete", function(ev) -- PackDelete: clean; PackDelete!: remove optional plugins
         local to_del = vim.tbl_filter(function(name) return not specs[name] or (ev.bang and specs[name].install == false) end, vim.tbl_keys(installed))
         if #to_del > 0 then vim.pack.del(to_del, { force = true }) end
-    end, { bang = true, nargs = "?", complete = function() return vim.tbl_keys(specs) end })
+    end, { bang = true })
 end
 
 function M.load(names) for _, name in ipairs(names) do load_plugin(specs[name]) end end
@@ -198,7 +198,7 @@ function M.list()
         title_pos = "center",
     })
     vim.bo[buf].modifiable = false
-    vim.keymap.set("n", "q", "<Cmd>close<CR>", { buffer = buf })
+    vim.keymap.set("n", "q", "<Cmd>close<CR>", { buf = buf })
 end
 
 return M

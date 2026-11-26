@@ -11,7 +11,18 @@ return {
             { "x", "<leader>ga", ":Gitsigns stage_hunk<CR>" },
             { "n", "<leader>gu", "<Cmd>lua require('gitsigns').reset_hunk()<CR>" },
             { "x", "<leader>gu", ":Gitsigns reset_hunk<CR>" },
-            { "n", "<leader>gb", "<Cmd>lua require('gitsigns').blame_line({full = true, ignore_whitespace = true})<CR>" },
+            { "n", "<leader>gb", function()
+                local name = vim.api.nvim_buf_get_name(0)
+                if not vim.startswith(name, "codediff://") then return require("gitsigns").blame_line({ full = true, ignore_whitespace = true }) end
+                local root, revision, path = require("codediff.core.virtual_file").parse_url(name)
+                if not root then return end
+                local bufnr, win, line = vim.api.nvim_get_current_buf(), vim.api.nvim_get_current_win(), vim.fn.line(".")
+                require("gitsigns").attach({ bufnr = bufnr, ctx = { toplevel = root, base = revision, file = path } }, function(err)
+                    if err then return vim.notify(tostring(err), vim.log.levels.ERROR) end
+                    if vim.api.nvim_get_current_win() ~= win or vim.api.nvim_get_current_buf() ~= bufnr or vim.fn.line(".") ~= line then return end
+                    require("gitsigns").blame_line({ full = true, ignore_whitespace = true })
+                end)
+            end },
         },
         config = function()
             require("gitsigns").setup({

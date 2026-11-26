@@ -1,32 +1,5 @@
 return {
     {
-        "folke/sidekick.nvim",
-        install = false,
-        keys = {
-            { "n", "<leader>c", "<Cmd>lua require('sidekick.cli').toggle({name = 'claude'})<CR>" },
-            { "x", "<leader>c", "<Cmd>lua require('sidekick.cli').send({name = 'claude', msg = '{this}'})<CR>" },
-            { "n", "<leader>h", "<Cmd>lua require('sidekick.cli').toggle({name = 'codex'})<CR>" },
-            { "x", "<leader>h", "<Cmd>lua require('sidekick.cli').send({name = 'codex', msg = '{this}'})<CR>" },
-        },
-        config = function()
-            local format = function(text, str) -- sometimes sidekick sends @path :Ln
-                return str:gsub("@([^@]-) :L(%d+)%-L(%d+)", "@%1#L%2-%3"):gsub("@([^@]-) :L(%d+):C%d+%-?C?%d*", "@%1#L%2"):gsub("@([^@]-) :L(%d+)", "@%1#L%2")
-            end
-            require("sidekick").setup({
-                cli = {
-                    tools = { claude = { format = format }, codex = { format = format } },
-                    win = {
-                        split = { width = 0.4 },
-                        keys = {
-                            buffers = { "<C-p>", "buffers", mode = "nt", desc = "open buffer picker" },
-                            prompt = { "<C-b>", "prompt", mode = "t", desc = "insert prompt or context" },
-                        },
-                    },
-                },
-            })
-        end,
-    },
-    {
         "nvim-neo-tree/neo-tree.nvim",
         install = false,
         version = vim.version.range("3"),
@@ -212,14 +185,14 @@ return {
                 { "Remove folder from workspace", [[lua vim.lsp.buf.remove_workspace_folder()]], "Remove folder from workspace for LSP" },
                 { "--", "" },
                 { "Show LSP info", [[checkhealth vim.lsp]], "Check vim.lsp health" },
-                { "Open LSP l&og", [[lua vim.cmd.edit(vim.lsp.get_log_path())]], "Open lsp.log" },
-                { "Clear LSP log", [[lua vim.fn.writefile({}, vim.lsp.get_log_path())]], "Empty lsp.log" },
+                { "Open LSP l&og", [[log lsp]], "Open lsp.log" },
+                { "Clear LSP log", [[lua vim.fn.writefile({}, vim.lsp.log.get_filename())]], "Empty lsp.log" },
             })
             vim.fn["quickui#menu#install"]("&Packages", {
                 { "&Pack list", [[lua require('pack').list()]], "List plugins" },
-                { "Pack &update", [[lua vim.pack.update()]], "Update plugins" },
-                { "Pack restore", [[lua vim.pack.update(nil, { target = "lockfile" })]], "Restore plugins to lockfile versions" },
-                { "Pack &delete", [[call feedkeys(":PackDelete ", "n")]], "Delete a plugin" },
+                { "Pack &update", [[packupdate]], "Update plugins" },
+                { "Pack restore", [[packupdate ++lockfile]], "Restore plugins to lockfile versions" },
+                { "Pack &delete", [[call feedkeys(":packdel! ", "n")]], "Delete a plugin" },
                 { "--", "" },
                 { "Ma&son packages", [[Mason]], "Mason packages" },
                 { "Mason &install", [[lua require('lsp').install_packages()]], "Install commonly used servers, linters, and formatters" },

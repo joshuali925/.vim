@@ -109,6 +109,7 @@ local function highlight_plugins()
         vim.api.nvim_set_hl(0, "QuickScopePrimary", { fg = "#916100" })
         vim.api.nvim_set_hl(0, "QuickScopeSecondary", { fg = "#005e7d" })
     end
+    vim.api.nvim_set_hl(0, "MCursor", { reverse = true })
     vim.api.nvim_set_hl(0, "QuickBG", { link = "CursorLine" }) -- quickui
     vim.api.nvim_set_hl(0, "NeoTreeGitIgnored", { link = "Comment" })
     vim.api.nvim_set_hl(0, "BlinkCmpGhostText", { link = "LspCodeLens" })
@@ -123,9 +124,7 @@ end
 function M.switch(index)
     local states_file = vim.fn.stdpath("config") .. "/lua/states.lua"
     vim.cmd.call(("writefile(['vim.g.theme_index = %s'] + readfile('%s')[1:], '%s')"):format(index, states_file, states_file))
-    local session = vim.fn.fnameescape(vim.fn.stdpath("cache") .. "/restart_session.vim")
-    vim.cmd.mksession({ session, bang = true })
-    vim.cmd.restart("source " .. session)
+    vim.cmd.restart()
 end
 
 return M

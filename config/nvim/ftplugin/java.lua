@@ -28,9 +28,9 @@ local config = {
 require("pack").load({ "nvim-jdtls" })
 require("jdtls").start_or_attach(config)
 
-vim.keymap.set("n", "<leader>D", "<Cmd>lua require('jdtls').super_implementation()<CR>", { buffer = true })
+vim.keymap.set("n", "<leader>D", "<Cmd>lua require('jdtls').super_implementation()<CR>", { buf = 0 })
 vim.keymap.set("n", "<C-t>", function()
     local filename = vim.fn.expand("%:t:r")
     filename = string.sub(filename, -4) == "Test" and string.sub(filename, 1, -5) or filename .. "Test"
     require("snacks.picker").files({ on_show = function() vim.cmd.stopinsert() end, search = filename })
-end, { buffer = true })
+end, { buf = 0 })

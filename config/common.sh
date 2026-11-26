@@ -261,14 +261,12 @@ pscpu() {
 }
 
 psmem() {
-  local ps_out
-  if [[ $OSTYPE = darwin* ]]; then
-    ps_out=$(ps -mwwAo pid,rss,command)
-  else
-    ps_out=$(ps axwwo pid,rss,args --sort -size)
-  fi
-  if [[ $# -gt 0 ]]; then ps_out=$(grep -i "$@" <<< "$ps_out" | head -n 16); fi
-  head -n 16 <<< "$ps_out" | awk '{ hr=$2/1024 ; printf("%7s %9.2f Mb\t",$1,hr) } { for ( x=3 ; x<=NF ; x++ ) { printf("%s ",$x) } print "" }'
+  ps -Aww -o pid= -o rss= -o command= | grep -i "${@:-}" | sort -k2,2nr | awk '
+    BEGIN { printf "%7s %10s  %s\n", "PID", "RSS (MiB)", "COMMAND" }
+    match($0, /^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]*/) && shown++ < 15 {
+      printf "%7s %10.2f  %s\n", $1, $2 / 1024, substr($0, RLENGTH + 1)
+    }
+  '
 }
 
 sudorun() {
@@ -606,11 +604,9 @@ bin() {
 docker-shell() {
   if [[ $1 = new || $1 = env ]]; then
     mkdir -p ~/.local/docker-share
-    if [[ $1 = new ]]; then
-      docker run -e TERM --network host -w /root -v ~/.local/docker-share:/docker-share -v ~/.vim:/root/.vim -it --rm alpine:edge sh -uelic 'apk add curl bash vim; .vim/bin/bashrc'
-    else
-      docker run -e TERM --network host -w /root -v ~/.local/docker-share:/docker-share -v ~/.vim:/root/.vim:ro -v ~/.local:/root/.local:ro -v ~/.config:/root/.config:ro -it --rm alpine:edge sh -uelic 'apk add curl bash vim; .vim/bin/bashrc'
-    fi
+    local mounts=(-v ~/.vim:/root/.vim)
+    if [[ $1 = env ]]; then mounts=(-v ~/.vim:/root/.vim:ro -v ~/.local:/root/.local:ro -v ~/.config:/root/.config:ro); fi
+    docker run -e TERM --network host -w /root -v ~/.local/docker-share:/docker-share "${mounts[@]}" -it --rm alpine:edge sh -uelic 'apk add curl bash vim; .vim/local-bin/bashrc'
     return $?
   fi
   local selected_id=$(docker ps --format '{{.ID}}|{{.Label "com.docker.compose.project"}}|{{.Names}}|{{.Status}}|{{.Image}}' | awk -F'|' '{ printf "%s %-35s %-30s %s\n", $1, ($2?"("$2") ":"") $3, $4, $5 }' | fzf --query="${1:-}" --height=100% --list-border=none --header='C-/: wrap | CR: shell | C-o: logs' --preview-window=up,70%,border-bottom,follow --preview='docker logs --follow --tail=1000 {1}' --bind='ctrl-/:change-preview-window(wrap|nowrap)' --bind='ctrl-o:execute:docker logs --follow --tail=10000 {1}')
@@ -689,7 +685,6 @@ if [[ $OSTYPE = darwin* ]]; then
   alias ideace='open -na "IntelliJ IDEA CE.app" --args'
   alias refresh-icon-cache='rm /var/folders/*/*/*/com.apple.dock.iconcache; killall Dock'
   alias toggle-dark-theme="osascript -e 'tell application \"System Events\" to tell appearance preferences to set dark mode to not dark mode'"
-  alias doll-outlook="hs -c 'require(\"doll\").resetOutlook()'"
   alias last-sleeps='pmset -g log | grep "Clamshell Sleep" | tail'
   browser-history() {
     local cols=$((COLUMNS - 26)) sep='{::}' fzftemp fzfprompt histfile=/tmp/browser-history-fzf.db

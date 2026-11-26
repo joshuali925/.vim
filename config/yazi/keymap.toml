@@ -78,6 +78,7 @@ prepend_keymap = [
   { on = ["m", "g"], run = '''shell -- realpath --relative-to="$(git rev-parse --show-toplevel || echo ~)" %h | head -c -1 | y''', desc = "Copy the relative path to git root or home" },
   { on = ["m", "p"], run = "link --relative", desc = "Symlink the relative path of files" },
   { on = ["m", "P"], run = "link", desc = "Symlink the absolute path of files" },
+  { on = ["m", "h"], run = "hardlink", desc = "Hardlink yanked files" },
   { on = ["m", "w"], run = "plugin command -- cow-paste", desc = "Paste yanked files with copy-on-write" },
   { on = ["m", "d", "5"], run = "plugin command -- 'md5sum \"$@\"'", desc = "Show selected files md5sum" },
   { on = ["m", "1"], run = "shell --block btop", desc = "Open btop" },

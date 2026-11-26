@@ -76,12 +76,6 @@ vim.keymap.set("x", "i<Space>", "iW")
 vim.keymap.set("o", "i<Space>", "iW")
 vim.keymap.set("x", "a<Space>", "aW")
 vim.keymap.set("o", "a<Space>", "aW")
-vim.keymap.set("x", "il", "^og_")
-vim.keymap.set("o", "il", "<Cmd>normal vil<CR>")
-vim.keymap.set("x", "al", "0o$")
-vim.keymap.set("o", "al", "<Cmd>normal val<CR>")
-vim.keymap.set("x", "ae", "GoggV")
-vim.keymap.set("o", "ae", "<Cmd>normal vae<CR>")
 vim.keymap.set("x", "a5", "iw%")
 vim.keymap.set("o", "a5", "<Cmd>normal va5<CR>")
 vim.keymap.set("n", "gp", "`[v`]")
@@ -158,7 +152,6 @@ vim.keymap.set("i", "<End>", "<C-o>g$")
 vim.keymap.set("i", "<C-_>", "<C-o>u")
 vim.keymap.set("n", "(", "<C-o>")
 vim.keymap.set("n", ")", "<C-i>")
-vim.keymap.set("n", "Q", "q")
 vim.keymap.set("i", "<C-r>/", [[<Cmd>call nvim_put([substitute(@/, '^\\<\|\\>$', '', 'g')], '', v:false, v:true)<CR>]])
 vim.keymap.set("n", "c@", "<Cmd>call funcs#edit_register()<CR>")
 vim.keymap.set("n", "U", "<Cmd>execute 'earlier ' . v:count1 . 'f'<CR>")
@@ -185,7 +178,24 @@ vim.keymap.set("n", "mw", "]q", { remap = true })
 vim.keymap.set("n", "mQ", "[Q", { remap = true })
 vim.keymap.set("n", "mW", "]Q", { remap = true })
 vim.keymap.set("i", "jk", "<Esc>")
-vim.keymap.set("n", "<C-c>", "<C-c><Cmd>nohlsearch<CR>")
+vim.keymap.set("n", "<C-n>", function()
+    local word = vim.fn.expand("<cword>")
+    if word == "" then return end
+    local col = vim.api.nvim_get_current_line():find(word, math.max(1, vim.fn.col(".") - #word + 1), true)
+    if not col then return end
+    vim.fn.cursor(0, col)
+    vim.fn.eval([[{-> execute('silent! keepjumps keeppatterns normal! 1Q*')}()]])
+end)
+vim.keymap.set("n", "<leader><C-n>", "<Cmd>normal! zq*1q=<CR>")
+local multicursor_ns = vim.api.nvim_create_namespace("nvim.multicursor")
+vim.keymap.set("x", "<C-n>", function()
+    local start, finish = unpack(vim.fn.getregionpos(vim.fn.getpos("v"), vim.fn.getpos("."), { type = vim.fn.mode(), bounds = true })[1])
+    if start[3] == 0 and start[2] == finish[2] then return end
+    vim.cmd.normal("*")
+    vim.api.nvim_buf_set_extmark(0, multicursor_ns, start[2] - 1, math.max(0, start[3] - 1), {})
+    vim.api.nvim_feedkeys("gn", "ni", false)
+end)
+vim.keymap.set("n", "<C-c>", ("<C-c><Cmd>nohlsearch<Bar>call nvim_buf_clear_namespace(0, %d, 0, -1)<CR>"):format(multicursor_ns))
 vim.keymap.set("n", "<C-w><C-c>", "<Esc>")
 vim.keymap.set("n", "<C-w><", "<C-w><<C-w>", { remap = true })
 vim.keymap.set("n", "<C-w>>", "<C-w>><C-w>", { remap = true })
@@ -201,6 +211,8 @@ vim.keymap.set({ "n", "t" }, "<M-k>", "<Cmd>call plugins#tmux_navigator#resize('
 vim.keymap.set({ "n", "t" }, "<M-l>", "<Cmd>call plugins#tmux_navigator#resize('l')<CR>")
 vim.keymap.set("n", "<C-f>", "<Cmd>lua require('lsp').organize_imports_and_format()<CR>")
 vim.keymap.set("x", "<C-f>", "<Cmd>Conform<CR><Esc>")
+vim.keymap.set({ "n", "x" }, "<leader>y", '"+y')
+vim.keymap.set("n", "<leader>Y", '"+y$')
 vim.keymap.set({ "n", "x" }, "<leader>p", [["0p]])
 vim.keymap.set({ "n", "x" }, "<leader>P", [["0P]])
 vim.keymap.set("i", "<leader>r", "<Esc><leader>r", { remap = true })
@@ -232,7 +244,7 @@ vim.keymap.set("n", "<leader>X", "<Cmd>call funcs#quit(1, 1)<CR>") -- force quit
 vim.keymap.set("n", "yov", "':setlocal virtualedit=' . (&virtualedit == 'block' ? 'all' : 'block') . '<CR>'", { expr = true })
 vim.keymap.set("n", "yog", "<Cmd>lua require('rooter').toggle()<CR>")
 vim.keymap.set("n", "yoR", "<Cmd>if get(g:, 'ReaderMode', 0) == 0 | nnoremap <nowait> d <C-d>| nnoremap u <C-u> | else | execute 'nunmap d' | execute 'nunmap u' | endif | let g:ReaderMode = 1 - get(g:, 'ReaderMode', 0) | lua vim.notify('Reader mode ' .. (vim.g.ReaderMode == 1 and 'on' or 'off'))<CR>")
-vim.keymap.set("t", "<C-u>", [[get(get(b:, 'sidekick_cli', {}), 'name', '') ==# 'claude' ? '<C-u>' : '<C-\><C-n>']], { expr = true })
+vim.keymap.set("t", "<C-u>", function() return vim.tbl_contains({ "yazi", "lazygit", "claude", "codex" }, vim.fs.basename(vim.tbl_get(vim.b, "snacks_terminal", "cmd", 1))) and "<C-u>" or "<C-\\><C-n>" end, { expr = true })
 vim.keymap.set("t", "<C-\\><C-u>", "<C-u>")
 vim.keymap.set("c", "<C-Space>", [[':/?' =~ getcmdtype() ? '.\{-}' : '<C-Space>']], { expr = true, replace_keycodes = false })
 vim.keymap.set("c", "<BS>", [[':/?' =~ getcmdtype() && '.\{-}' == getcmdline()[getcmdpos()-6:getcmdpos()-2] ? '<BS><BS><BS><BS><BS>' : '<BS>']], { expr = true, replace_keycodes = false })
@@ -258,49 +270,28 @@ vim.api.nvim_create_autocmd("BufReadPost", {
         vim.b.cursor_restored = true
         pcall(vim.api.nvim_win_set_cursor, 0, vim.api.nvim_buf_get_mark(args.buf, '"'))
         vim.opt_local.winbar = "%f"
-        vim.api.nvim_create_autocmd({ "InsertEnter", "TextChanged" }, { once = true, buffer = args.buf, command = "let b:bufpersist = 1" })
+        vim.api.nvim_create_autocmd({ "InsertEnter", "TextChanged" }, { once = true, buf = args.buf, command = "let b:bufpersist = 1" })
     end,
 })
-local pre_yank_view
-vim.keymap.set({ "n", "x" }, "y", function()
-    pre_yank_view = vim.fn.winsaveview()
-    return "y"
-end, { expr = true })
-vim.keymap.set("n", "Y", function()
-    pre_yank_view = vim.fn.winsaveview()
-    return "y$"
-end, { expr = true })
-vim.keymap.set({ "n", "x" }, "<leader>y", '"+y', { remap = true })
-vim.keymap.set("n", "<leader>Y", '"+y$', { remap = true })
-vim.api.nvim_create_autocmd("TextYankPost", {
-    group = "AutoCommands",
-    callback = function()
-        if vim.v.event.operator == "y" and pre_yank_view then pcall(vim.fn.winrestview, pre_yank_view) end
-        vim.highlight.on_yank({ higroup = "IncSearch", timeout = 200 })
-    end,
-})
+vim.api.nvim_create_autocmd("CmdAtom", { group = "AutoCommands", pattern = "operator", callback = function(ev) if ev.data.operator == "y" then vim.api.nvim_win_set_cursor(0, ev.data.pos) end end })
+vim.api.nvim_create_autocmd("TextYankPost", { group = "AutoCommands", callback = function() vim.hl.hl_op({ higroup = "IncSearch", timeout = 200 }) end })
 vim.api.nvim_create_autocmd("VimResized", { group = "AutoCommands", command = "wincmd =" })
 vim.api.nvim_create_autocmd("FileType", { group = "AutoCommands", command = "setlocal formatoptions=rjql" })
 vim.api.nvim_create_autocmd("FileType", { group = "AutoCommands", pattern = "vim", command = [[setlocal commentstring=\"\ %s]] })
-vim.api.nvim_create_autocmd("FileType", { group = "AutoCommands", pattern = { "help", "man", "snacks_terminal", "sidekick_terminal" }, command = "noremap <nowait> <buffer> d <C-d>| noremap <buffer> u <C-u>" })
+vim.api.nvim_create_autocmd("FileType", { group = "AutoCommands", pattern = { "help", "man", "snacks_terminal" }, command = "noremap <nowait> <buffer> d <C-d>| noremap <buffer> u <C-u>" })
 vim.api.nvim_create_autocmd("FileType", { group = "AutoCommands", pattern = "nvim-pack", command = "noremap <buffer> <leader>q <Cmd>lua if vim.api.nvim_buf_get_lines(0, 0, 1, false)[1]:match('^# Update ') then local l = vim.fn.stdpath('config') .. '/nvim-pack-lock.json'; vim.uv.fs_copyfile(l, l .. '.bak') end<CR><Cmd>write<CR>" })
 vim.api.nvim_create_autocmd("FileType", {
     group = "AutoCommands",
     pattern = "zsh",
-    callback = function()
+    callback = function(args)
         if vim.api.nvim_buf_get_name(0):match(".*/tmp/zsh.*") then -- https://www.reddit.com/r/neovim/comments/1m9iyem/comment/n58cnee
-            vim.keymap.set("n", "<C-f>", [[<Cmd>%s/&&/\\\r\&\&/ge|%s/--/\\\r  --/ge|%s/ -\(\w\)/ \\\r  -\1/ge<CR><Cmd>nohlsearch<CR>]], { buffer = true })
-            vim.keymap.set("x", "<C-f>", [[:s/&&/\\\r\&\&/ge|'<,'>s/--/\\\r  --/ge|'<,'>s/ -\(\w\)/ \\\r  -\1/ge<CR><Cmd>nohlsearch<CR>]], { buffer = true, silent = true })
+            vim.keymap.set("n", "<C-f>", [[<Cmd>%s/&&/\\\r\&\&/ge|%s/--/\\\r  --/ge|%s/ -\(\w\)/ \\\r  -\1/ge<CR><Cmd>nohlsearch<CR>]], { buf = args.buf })
+            vim.keymap.set("x", "<C-f>", [[:s/&&/\\\r\&\&/ge|'<,'>s/--/\\\r  --/ge|'<,'>s/ -\(\w\)/ \\\r  -\1/ge<CR><Cmd>nohlsearch<CR>]], { buf = args.buf, silent = true })
         end
     end,
 })
-vim.api.nvim_create_autocmd("CmdwinEnter", { group = "AutoCommands", callback = function() vim.keymap.set("n", "<CR>", "<CR>", { buffer = true }) end })
+vim.api.nvim_create_autocmd("CmdwinEnter", { group = "AutoCommands", callback = function() vim.keymap.set("n", "<CR>", "<CR>", { buf = 0 }) end })
 vim.api.nvim_create_autocmd("BufEnter", { group = "AutoCommands", pattern = "term://*", command = [[if line('$') <= line('w$') && len(filter(getline(line('.') + 1, '$'), 'trim(v:val) != ""')) == 0 | startinsert | endif]] })
-vim.api.nvim_create_autocmd("BufDelete", { -- TODO remove after 0.12.3 https://github.com/neovim/neovim/pull/39070
-    group = "AutoCommands",
-    callback = function(ev) if vim.bo[ev.buf].buftype == "" and vim.api.nvim_buf_get_name(ev.buf) ~= "" then vim.cmd("wshada") end end,
-})
-
 
 -- commands {{{1
 vim.api.nvim_create_user_command("SetRunCommand", "if '<bang>' != '' | let b:RunCommand = <q-args> | else | let g:RunCommand = <q-args> | endif", { complete = "file", nargs = "*", bang = true })
@@ -369,7 +360,7 @@ vim.defer_fn(function()
     require("vim._core.ui2").enable({ -- https://www.reddit.com/r/neovim/comments/1sa95g4/no_more_press_enter_with_ui2_with_example/
         msg = {
             targets = {
-                [""] = "msg",
+                default = "msg",
                 empty = "cmd",
                 bufwrite = "msg",
                 confirm = "cmd",
@@ -377,10 +368,11 @@ vim.defer_fn(function()
                 echo = "msg",
                 echomsg = "msg",
                 echoerr = "pager",
-                completion = "cmd",
+                ["^nvim%.completion$"] = "cmd",
                 list_cmd = "pager",
                 lua_error = "pager",
                 lua_print = "msg",
+                ["^lsp%."] = "msg",
                 progress = "pager",
                 rpc_error = "pager",
                 quickfix = "msg",
@@ -396,7 +388,7 @@ vim.defer_fn(function()
                 wmsg = "msg",
                 typed_cmd = "cmd",
             },
-            msg = { height = 0.3, timeout = 3500 },
+            msg = { height = 0.3 },
         },
     })
 end, 50)

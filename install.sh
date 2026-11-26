@@ -146,8 +146,8 @@ install-devtools() {
     log 'Updated mac settings'  # https://sxyz.blog/macos-setup/
     # git clone https://github.com/iDvel/rime-ice ~/Library/Rime --depth=1  # open rime from /Library/Input Methods/Squirrel.app
     # sed -i 's/\(Shift_[LR]: \)noop/\1commit_code/' ~/Library/Rime/default.yaml  # https://github.com/iDvel/rime-ice/pull/129
-    # brew install -y apfel btop pstree blueutil  # blueutil used by niz-plum.lua in hammerspoon
-    # brew install -y --cask font-jetbrains-mono-nerd-font wezterm@nightly neovide linearmouse maccy pixpin thaw@beta doll hammerspoon squirrel-app darkmodebuddy coconutbattery handy orion orbstack cardinal-search windows-app
+    # brew install -y apfel btop pstree
+    # brew install -y --cask font-jetbrains-mono-nerd-font wezterm@nightly neovide linearmouse maccy pixpin thaw@beta doll squirrel-app darkmodebuddy coconutbattery handy orion orbstack cardinal-search windows-app
     # tempfile=$(mktemp) && curl -o $tempfile https://raw.githubusercontent.com/wez/wezterm/main/termwiz/data/wezterm.terminfo && tic -x -o ~/.terminfo $tempfile && rm $tempfile
     # to update casks: brew upgrade --cask --greedy
     # to update one cask: brew upgrade --cask wezterm@nightly --greedy-latest
@@ -184,7 +184,6 @@ install-dotfiles() {
   if [[ $PLATFORM = darwin ]]; then
     link-file ~/.vim/config/lazygit_config.yml ~/Library/Application\ Support/lazygit/config.yml
     link-file ~/.vim/config/wezterm/wezterm.lua ~/.config/wezterm/wezterm.lua
-    link-file ~/.vim/config/hammerspoon ~/.hammerspoon --relative
     mkdir -p ~/.config/neovide && echo 'frame = "none"' > ~/.config/neovide/config.toml
   elif [[ $OSTYPE = linux-android ]]; then
     append-once 'export SSH_CLIENT=1 TMUX_NO_TPM=1' ~/.zshrc
@@ -227,33 +226,63 @@ install-kiri() {
 }
 
 install-user() {
-  local name="${1:-}" path entry
-  local -a links=("$HOME"/.local/bin/* "$HOME"/{.local/lib/nvim,.local/share/nvim/site,.local/share/nvim/mason,.config/tmux/plugins,.terminfo}) copies=(.local/zim .cache/p10k-term/gitstatus) readable
-  log "Creating user $name.."
-  sudo useradd -m -d "${HOME%/*}/$name" -s "$(command -v zsh)" "$name"
-  for entry in "$(id -gn)" docker kiri; do if getent group "$entry" > /dev/null; then sudo usermod -aG "$entry" "$name"; fi; done
-  log "Setting up environment.."
-  for path in "${links[@]}"; do if [[ -e $path && ! -L $path ]]; then readable+=("$path"); fi; done
-  for entry in "${links[@]}"; do
-    if [[ ! -L $entry ]] || ! entry=$(readlink -e "$entry"); then continue; fi
-    for path in "${readable[@]}"; do if [[ $entry/ = "$path"/* ]]; then continue 2; fi; done
-    if [[ $entry =~ ^"$HOME"(/[^/]+){1,3} ]]; then readable+=("${BASH_REMATCH[0]}"); fi
-  done
-  for path in "${readable[@]}"; do while [[ $path != "$HOME" ]]; do path=${path%/*}; chmod g+x "$path"; done; done
-  chmod -R g+rX "${readable[@]}"
-  sudo mkdir -m 700 "${HOME%/*}/$name/.vim" "${HOME%/*}/$name/.ssh"
-  if [[ -f ~/.ssh/authorized_keys ]]; then sudo cp ~/.ssh/authorized_keys "${HOME%/*}/$name/.ssh/"; fi
-  (cd ~/.vim && { printf '.git\0'; git ls-files -z | while IFS= read -r -d '' path; do if [[ -e $path || -L $path ]]; then printf '%s\0' "$path"; fi; done; } | sudo xargs -0 cp -a --reflink=auto --parents -t "${HOME%/*}/$name/.vim")
-  (cd ~ && for path in "${copies[@]}"; do if [[ -e $path ]]; then sudo cp -a --reflink=auto --parents "$path" "${HOME%/*}/$name"; fi; done)
-  sudo chown -R "$name:$(id -gn "$name")" "${HOME%/*}/$name"
-  sudo -u "$name" -H bash "${HOME%/*}/$name/.vim/install.sh" install dotfiles
+  local name="${1:-}" home path entry
+  if [[ -z $name ]]; then echo "usage: bash $0 install user-<name>" >&2; exit 1; fi
+  local -a links=("$HOME"/.local/bin/* "$HOME"/{.local/lib/nvim,.local/share/nvim/site,.local/share/nvim/mason,.config/tmux/plugins,.terminfo}) copies=(.local/zim .cache/p10k-term/gitstatus) readable sudo=(command) as
+  if [[ $PLATFORM = darwin ]]; then
+    home="$HOME/sandbox/$name"
+    local prefix=$(brew --prefix) launcher="$HOME/.local/bin/sandbox-$name"
+    local brew_path="$prefix/bin:$prefix/sbin:$prefix/opt/coreutils/libexec/gnubin"
+    as=(sandbox-exec -p "(version 1) (allow default) (deny file-write*) (allow file-write* (subpath \"$home\") (subpath \"/private/tmp\") (subpath \"/private/var/folders\") (regex #\"^/dev/\")) (deny signal) (allow signal (target same-sandbox))"
+      env -i "HOME=$home" "USER=$USER" "LOGNAME=$USER" "SHELL=$(command -v zsh)" "TMPDIR=$home/.vim/tmp" "TMUX_TMPDIR=$home/.vim/tmp" "MISE_CEILING_PATHS=$HOME" "PATH=$brew_path:/usr/bin:/bin:/usr/sbin:/sbin")
+    log "Creating sandbox $home.."
+    mkdir -p "$home/.vim"
+    append-once "export PATH=\"$brew_path:\$PATH\"" "$home/.bashrc" "$home/.zshrc"
+    cat > "$launcher" << EOF
+#!/usr/bin/env bash
+case \${1:-} in
+  '') ;;
+  -h | --help) echo "Usage: \${0##*/} [--delete]"; exit ;;
+  --delete) rm -rf '$home' '$launcher' && echo 'Deleted sandbox $home'; exit ;;
+  *) "\$0" --help >&2; exit 2 ;;
+esac
+cd '$home' || exit 1
+exec $(printf '%q ' "${as[@]}") TERM="\${TERM:-xterm-256color}" COLORTERM="\${COLORTERM:-}" TERM_PROGRAM="\${TERM_PROGRAM:-}" LANG="\${LANG:-en_US.UTF-8}" zsh -l
+EOF
+    chmod +x "$launcher"
+  else
+    home="${HOME%/*}/$name" sudo=(sudo) as=(sudo -u "$name" -H)
+    log "Creating user $name.."
+    sudo useradd -m -d "$home" -s "$(command -v zsh)" "$name"
+    for entry in "$(id -gn)" docker kiri; do if getent group "$entry" > /dev/null; then sudo usermod -aG "$entry" "$name"; fi; done
+    log "Setting up environment.."
+    for path in "${links[@]}" ~/.local/share/mise/installs; do if [[ -e $path && ! -L $path ]]; then readable+=("$path"); fi; done
+    for entry in "${links[@]}"; do
+      if [[ ! -L $entry ]] || ! entry=$(readlink -e "$entry"); then continue; fi
+      for path in "${readable[@]}"; do if [[ $entry/ = "$path"/* ]]; then continue 2; fi; done
+      if [[ $entry =~ ^"$HOME"(/[^/]+){1,3} ]]; then readable+=("${BASH_REMATCH[0]}"); fi
+    done
+    for path in "${readable[@]}"; do while [[ $path != "$HOME" ]]; do path=${path%/*}; chmod g+x "$path"; done; done
+    chmod -R g+rX "${readable[@]}"
+    sudo mkdir -m 700 "$home/.vim" "$home/.ssh"
+    if [[ -f ~/.ssh/authorized_keys ]]; then sudo cp ~/.ssh/authorized_keys "$home/.ssh/"; fi
+  fi
+  (cd ~/.vim && { printf '.git\0'; git ls-files -z | while IFS= read -r -d '' path; do if [[ -e $path || -L $path ]]; then printf '%s\0' "$path"; fi; done; } | "${sudo[@]}" xargs -0 cp -a --reflink=auto --parents -t "$home/.vim")
+  (cd ~ && for path in "${copies[@]}"; do if [[ -e $path ]]; then "${sudo[@]}" cp -a --reflink=auto --parents "$path" "$home"; fi; done)
+  if [[ $PLATFORM != darwin ]]; then sudo chown -R "$name:$(id -gn "$name")" "$home"; fi
+  "${as[@]}" bash "$home/.vim/install.sh" install dotfiles
   for path in "${links[@]}"; do
     if [[ ! -e $path ]]; then continue; fi
-    sudo -u "$name" mkdir -p "$(dirname "${path/#"$HOME"/${HOME%/*}/$name}")"
-    sudo -u "$name" ln -sT "$path" "${path/#"$HOME"/${HOME%/*}/$name}"
+    "${as[@]}" mkdir -p "$(dirname "${path/#"$HOME"/$home}")"
+    "${as[@]}" ln -sT "$path" "${path/#"$HOME"/$home}"
   done
-  log "Created user $name, log in with ${YELLOW}ssh $name@localhost${CYAN} or ${YELLOW}sudo su - $name"
-  log "Grant sudo with ${YELLOW}sudo usermod -aG $(if getent group sudo > /dev/null; then echo sudo; else echo wheel; fi) $name${CYAN}, delete with ${YELLOW}sudo pkill -u $name; pidwait -u $name; sudo userdel -r $name"
+  if [[ -x ~/.local/bin/mise ]]; then "${as[@]}" "$home/.local/bin/mise" -C "$home" settings set shared_install_dirs "$HOME/.local/share/mise/installs"; fi
+  if [[ $PLATFORM = darwin ]]; then
+    log "Created sandbox $home, enter with ${YELLOW}sandbox-$name${CYAN}, delete with ${YELLOW}sandbox-$name --delete"
+  else
+    log "Created user $name, log in with ${YELLOW}ssh $name@localhost${CYAN} or ${YELLOW}sudo su - $name"
+    log "Grant sudo with ${YELLOW}sudo usermod -aG $(if getent group sudo > /dev/null; then echo sudo; else echo wheel; fi) $name${CYAN}, delete with ${YELLOW}sudo pkill -u $name; pidwait -u $name; sudo userdel -r $name"
+  fi
 }
 
 install-java() {  # JDK list: https://raw.githubusercontent.com/shyiko/jabba/HEAD/index.json
@@ -427,8 +456,10 @@ install-claude-code() {
   # npx -y skills add danyuchn/asd-ste100-skill --agent claude-code --yes --global
   # npx -y skills add GoogleChrome/modern-web-guidance --agent claude-code --yes
   # npx -y skills add Leonxlnx/taste-skill --agent claude-code --yes
-  # npx -y skills add tt-a1i/archify --agent claude-code --yes  # alternative: https://github.com/yizhiyanhua-ai/fireworks-tech-graph
+  # npx -y skills add zarazhangrui/frontend-slides --agent claude-code --yes
+  # npx -y skills add tt-a1i/archify --agent claude-code --yes  # alternative: https://github.com/yizhiyanhua-ai/fireworks-tech-graph, https://github.com/oh-my-mermaid/oh-my-mermaid
   # npx -y skills add heygen-com/hyperframes --agent claude-code --yes  # alternative?: alchaincyf/huashu-design, https://github.com/aaitor/skill-video-studio
+  # npx -y skills add janestreet/agent_skills --agent claude-code --yes  # socratic-tutor
   # npx -y skills add vercel-labs/agent-skills --skill vercel-react-best-practices --agent claude-code --yes
   # npx -y skills add shadcn-ui/ui --agent claude-code --yes
   # bin install https://github.com/wdhwg001/csift && npx -y skills add wdhwg001/csift --agent claude-code --yes --global  # alternative: https://github.com/emberian/cv
@@ -455,6 +486,17 @@ install-claude-code() {
     echo '{"env":{"AWS_BEARER_TOKEN_BEDROCK":""}}' | sudo tee "$managed_settings"
     log "${BG_RED}TODO${CYAN}: update bedrock key in ${YELLOW}$managed_settings"
   fi
+}
+
+install-pi() {
+  log "Installing pi and plugins.."
+  curl -fsSL https://pi.dev/install.sh | sh
+  pi install npm:pi-token-speed  # for omp: omp plugin install @aisensiy/pi-live-speed
+  pi install npm:pi-input-history
+  pi install npm:pi-powerline-footer
+  pi install npm:pi-web-access
+  pi install npm:pi-goal-x
+  log "Installed pi and plugins"
 }
 
 install-k3s() {

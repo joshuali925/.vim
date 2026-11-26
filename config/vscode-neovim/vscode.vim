@@ -54,10 +54,8 @@ xnoremap a<Space> aW
 onoremap a<Space> aW
 xnoremap il ^og_
 onoremap <silent> il :normal vil<CR>
-xnoremap al 0o$
+xnoremap al GoggV
 onoremap <silent> al :normal val<CR>
-xnoremap ae GoggV
-onoremap <silent> ae :normal vae<CR>
 xnoremap if v%va)ob
 onoremap <silent> if :normal vif<CR>
 xnoremap a5 iw%

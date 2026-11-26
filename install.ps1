@@ -20,13 +20,17 @@ if (([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]:
 } else {
     irm get.scoop.sh | iex
 }
-if (Test-Path "Z:\TEMP" -PathType Container) { scoop config cache_path "Z:\TEMP\scoop" }
+if (Test-Path "Z:\TEMP" -PathType Container) {
+    scoop config cache_path "Z:\TEMP\scoop"
+    Add-Content -Path "$env:USERPROFILE\.npmrc" -Value "cache=Z:\TEMP\npm"
+    [Environment]::SetEnvironmentVariable("UV_CACHE_DIR", "Z:\TEMP\uv", "User")  # will be overwritten by scoop install uv
+}
+scoop install https://raw.githubusercontent.com/caomengxuan666/Extras/refs/heads/niubash-manifest/bucket/niubash.json  # TODO https://github.com/ScoopInstaller/Extras/pull/19334
+$winuxBin = "$env:USERPROFILE\scoop\apps\niubash\current\winuxcmd\usr\bin"  # alternative: scoop install uutils-coreutils
+$env:Path = (("$winuxBin;" + $env:Path -split ";" | Select-Object -Unique) -join ";")
 scoop bucket add extras  # buckets rely on git, git is provided by niubash
 scoop bucket add nerd-fonts
 scoop install yazi fzf bat extras/lazygit delta mise nerd-fonts/Maple-Mono-NF-CN
-scoop install https://raw.githubusercontent.com/unixwin/niubash/master/installer/scoop/niubash.json  # TODO https://github.com/ScoopInstaller/Extras/pull/19334
-$winuxBin = "$env:USERPROFILE\scoop\apps\niubash\current\winuxcmd\usr\bin"  # alternative: scoop install uutils-coreutils
-$env:Path = (("$winuxBin;" + $env:Path -split ";" | Select-Object -Unique) -join ";")
 Add-Content -Path "$env:USERPROFILE\.npmrc" -Value "prefix=$env:USERPROFILE\.local\lib\node-packages"
 
 # install gow and setup deduped path

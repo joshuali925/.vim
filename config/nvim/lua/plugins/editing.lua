@@ -43,7 +43,7 @@ return {
     {
         "monaqa/dial.nvim",
         install = false,
-        keys = { { { "n", "x" }, "<C-a>", "<Plug>(dial-increment)" } },
+        keys = { { { "n", "x" }, "<C-a>", "<Plug>(dial-increment)" }, { { "n", "x" }, "<C-x>", "<Plug>(dial-decrement)" } },
         config = function()
             local augend = require("dial.augend")
             require("dial.config").augends:register_group({
@@ -71,69 +71,5 @@ return {
                 },
             })
         end,
-    },
-    {
-        "jake-stewart/multicursor.nvim",
-        install = false,
-        keys = {
-            { { "n", "x" }, "<C-n>", "<Cmd>lua require('multicursor-nvim').matchAddCursor(1)<CR>" },
-            {
-                { "n", "x" },
-                "<leader><C-n>",
-                function()
-                    require("multicursor-nvim").clearCursors()
-                    require("multicursor-nvim").matchAllAddCursors()
-                end,
-            },
-            { { "n", "x" }, "<C-Down>", "<Cmd>lua require('multicursor-nvim').lineAddCursor(1)<CR>" },
-            { { "n", "x" }, "<C-Up>", "<Cmd>lua require('multicursor-nvim').lineAddCursor(-1)<CR>" },
-            { "n", "<C-Leftmouse>", "<Cmd>lua require('multicursor-nvim').handleMouse()<CR>" },
-            { "n", "<C-LeftDrag>", "<Cmd>lua require('multicursor-nvim').handleMouseDrag()<CR>" },
-            { "n", "<leader>gv", "<Cmd>lua require('multicursor-nvim').restoreCursors()<CR>" },
-            {
-                { "n", "x" },
-                "<C-x>",
-                function()
-                    if require("multicursor-nvim").hasCursors() then
-                        require("multicursor-nvim").matchSkipCursor(1)
-                    else
-                        local isNormal = vim.fn.mode():match("^n.*")
-                        require("pack").load({ "dial.nvim" })
-                        require("dial.map").manipulate("decrement", isNormal and "normal" or "visual")
-                        if not isNormal then vim.cmd.normal({ "gv", bang = true }) end
-                    end
-                end,
-            },
-            {
-                { "n", "x" },
-                "<Tab>",
-                function()
-                    if require("multicursor-nvim").hasCursors() then
-                        require("multicursor-nvim").nextCursor()
-                    else
-                        vim.api.nvim_feedkeys(vim.keycode("<Tab>"), "n", false)
-                    end
-                end,
-            },
-            {
-                { "n", "x" },
-                "<S-Tab>",
-                function()
-                    if require("multicursor-nvim").hasCursors() then
-                        require("multicursor-nvim").prevCursor()
-                    else
-                        vim.api.nvim_feedkeys(vim.keycode("<S-Tab>"), "n", false)
-                    end
-                end,
-            },
-            { "n", "<Esc>", function()
-                if not require("multicursor-nvim").cursorsEnabled() then
-                    require("multicursor-nvim").enableCursors()
-                elseif require("multicursor-nvim").hasCursors() then
-                    require("multicursor-nvim").clearCursors()
-                end
-            end },
-        },
-        config = function() require("multicursor-nvim").setup() end,
     },
 }

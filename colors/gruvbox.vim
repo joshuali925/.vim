@@ -36,7 +36,7 @@ hi TabLine cterm=none ctermfg=223 ctermbg=240 gui=none guifg=#ddc7a1 guibg=#5049
 hi TabLineFill cterm=none ctermfg=223 ctermbg=236 gui=none guifg=#d4be98 guibg=#32302f
 hi TabLineSel cterm=none ctermfg=235 ctermbg=246 gui=none guifg=#282828 guibg=#a89984
 hi Title term=bold cterm=bold ctermfg=208 gui=bold guifg=#e78a4e
-hi Visual term=reverse ctermbg=237 guibg=#45403d
+hi Visual term=reverse guifg=NONE guibg=#45403d gui=none ctermfg=NONE ctermbg=237 cterm=none
 hi WarningMsg term=standout cterm=bold ctermfg=214 gui=bold guifg=#d8a657
 hi WildMenu term=standout ctermfg=0 ctermbg=11 guifg=Black guibg=Yellow
 hi SignColumn term=standout ctermfg=223 ctermbg=236 guifg=#d4be98 guibg=#32302f

@@ -14,7 +14,6 @@ pager() {
 }
 
 case $(file -Lb --mime-type -- "$1") in
-  image/*) iterm-imgcat "$1"; read -r _; echo; exit 0 ;;
   video/*|audio/*) ffmpeg -i "$1"; read -r _; echo; exit 0 ;;
 esac
 

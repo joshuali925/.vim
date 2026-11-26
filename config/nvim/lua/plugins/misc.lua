@@ -26,26 +26,13 @@ return {
             { "n", "]m", "<Cmd>lua require('snacks.words').jump(vim.v.count1, true)<CR>" },
             { { "n", "x" }, "<leader>gr", "<Cmd>lua require('snacks.gitbrowse').open({ open = vim.env.SSH_CLIENT ~= nil and function(url) vim.schedule(function() vim.fn.setreg('+', url) end) end or nil })<CR>" },
             { "n", "<leader>b", "<Cmd>lua require('snacks.explorer').reveal()<CR>" },
-            { "n", "q", "<Cmd>lua require('snacks.picker').buffers()<CR>" },
-            {
-                "n",
-                "<C-p>",
-                function()
-                    local mc = package.loaded["multicursor-nvim"]
-                    if mc and mc.hasCursors() then mc.deleteCursor() else require("snacks.picker").smart() end
-                end,
-            },
+            { "n", "<C-p>", "<Cmd>lua require('snacks.picker').smart()<CR>" },
             {
                 "x",
                 "<C-p>",
                 function()
-                    local mc = package.loaded["multicursor-nvim"]
-                    if mc and mc.hasCursors() then
-                        mc.deleteCursor()
-                    else
-                        vim.cmd.execute([["normal! \<Esc>"]])
-                        require("snacks.picker").files({ on_show = function() vim.cmd.stopinsert() end, pattern = require("utils").get_visual_selection() })
-                    end
+                    vim.cmd.execute([["normal! \<Esc>"]])
+                    require("snacks.picker").files({ on_show = function() vim.cmd.stopinsert() end, pattern = require("utils").get_visual_selection() })
                 end,
             },
             { "n", "<leader><C-p>", function()
@@ -80,6 +67,8 @@ return {
             { "n", "mF", "<Cmd>lua require('bookmarks').pick({filter = {cwd = false}})<CR>" },
             { "n", "<C-o>", "<Cmd>lua require('utils').file_manager()<CR>" },
             { { "n", "t" }, "<C-b>", "<Cmd>lua require('snacks.terminal').toggle(nil, { win = { position = 'bottom' } })<CR>" },
+            { { "n", "x" }, "<leader>c", "<Cmd>lua require('utils').cli_terminal('claude')<CR>" },
+            { { "n", "x" }, "<leader>h", "<Cmd>lua require('utils').cli_terminal('codex')<CR>" },
             { "n", "<leader>to", "<Cmd>lua require('snacks.terminal').open(nil, { win = { position = 'bottom' }, cwd = vim.fn.expand('%:p:h') })<CR>" },
             { "n", "<leader>tv", "<Cmd>lua require('snacks.terminal').open(nil, { win = { position = 'right' } })<CR>" },
             { "n", "<leader>te", "<Cmd>lua require('utils').send_to_terminal()<CR>g@" },
@@ -139,7 +128,7 @@ return {
                             { icon = " ", key = "+", desc = "Git diff remote", action = ":CodeDiff @{upstream}..HEAD" },
                             { icon = "󰍜 ", key = "\\", desc = "Open quickui", action = ":lua require('pack').load({'vim-quickui'}); vim.fn['quickui#menu#open']('normal')" },
                             { icon = "󰏖 ", key = "p", desc = "List plugins (update: 'u', clean: 'x')", action = ":lua require('pack').list()" },
-                            { icon = "󰚰 ", key = "u", desc = "Update plugins", action = ":lua vim.pack.update()", hidden = true },
+                            { icon = "󰚰 ", key = "u", desc = "Update plugins", action = ":packupdate", hidden = true },
                             { icon = "󰃢 ", key = "x", desc = "Cleanup plugins", action = ":execute 'PackDelete' | lua require('pack').list()", hidden = true },
                             { icon = " ", key = "S", desc = "Open Mason", action = ":Mason" },
                             { icon = "󰑓 ", key = "r", desc = "Load session", action = ":call feedkeys(':SessionLoad', 'n')" },
@@ -303,7 +292,7 @@ return {
                         pattern = "git",
                         callback = function(args)
                             if vim.api.nvim_buf_get_name(args.buf):match("^minigit://") then
-                                vim.keymap.set("n", "<CR>", function() require("mini.git").show_at_cursor() end, { buffer = args.buf })
+                                vim.keymap.set("n", "<CR>", function() require("mini.git").show_at_cursor() end, { buf = args.buf })
                             end
                         end,
                     })

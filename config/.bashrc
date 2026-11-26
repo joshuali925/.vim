@@ -19,7 +19,6 @@ if [[ -n $PS1 ]]; then
   bind '"\eOA": history-search-backward'
   bind '"\eOB": history-search-forward'
   bind '"\e[1;5D": backward-word'
-  bind '"\e[1;5C": forward-word'
   bind '"\e[3;2~": backward-delete-char'
   bind '"\C-g": edit-and-execute-command'
   bind '"\C-w": unix-filename-rubout'
@@ -41,7 +40,7 @@ if [[ -n $PS1 ]]; then
       builtin bind "$@"
     }
     _niu_yy_widget() { NIU_WIDGET_RESULT=yy; NIU_WIDGET_ACCEPT=1; }
-    NIU_BINDKEYS=$'Ctrl+O:_niu_yy_widget\nCtrl+/:undo\n\\e[1;5C:autosuggest-partial-accept'  # C-o with bind -x hangs the prompt on windows
+    NIU_BINDKEYS=$'Ctrl+O:_niu_yy_widget\nCtrl+/:undo'  # C-o with bind -x hangs the prompt on windows
     _niu_report_cwd() {  # windows terminal's duplicate tab
       local p=$PWD
       case $p in /[A-Za-z]) p="${p:1:1}:/" ;; /[A-Za-z]/*) p="${p:1:1}:${p:2}" ;; esac
@@ -50,6 +49,7 @@ if [[ -n $PS1 ]]; then
     PROMPT_COMMAND+='; _niu_report_cwd'
   else
     stty -ixon werase undef  # disable Ctrl-S freeze, unbind werase to C-w
+    bind '"\e[1;5C": forward-word'  # niubash rebinds C-Right for accept suggestion
     # shellcheck disable=2016
     bind -x '"\C-o": "_old_pwd=$PWD; yy; [[ $_old_pwd != $PWD ]] && pwd"'  # somehow bind C-o will not trigger on mac. need pwd because using bind -x the prompt will not update. __fzf_cd__ style won't allow opening vim in yazi
   fi
@@ -113,6 +113,7 @@ fi
 shopt -u expand_aliases
 if [[ -n $NIU_SHELL ]]; then
   eval "$(< ~/.vim/config/common.sh)"  # niubash runs eval faster
+  PATH="$HOME/scoop/others/gow/shims:$PATH"  # winuxcmd less rejects -M
   vf() {
     local fzftemp=($(FZF_DEFAULT_COMMAND= fzf --walker=file,follow,hidden  --walker-skip=.git,node_modules,.venv --multi))
     if [[ -n $fzftemp ]]; then $EDITOR -- "${fzftemp[@]}"; fi

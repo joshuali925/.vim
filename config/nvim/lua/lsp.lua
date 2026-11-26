@@ -44,7 +44,7 @@ function M.install_packages()
     if #not_installed > 0 then
         vim.cmd.MasonInstall({ args = not_installed })
         local install_path = vim.fn.stdpath("data") .. "/mason"
-        vim.fn.mkdir(install_path .. "/bin", "p")
+        vim.fs.mkdir(install_path .. "/bin", { parents = true })
         vim.uv.fs_symlink(install_path .. "/packages/eslint-lsp/node_modules/.bin/vscode-css-language-server", install_path .. "/bin/vscode-css-language-server")
         vim.uv.fs_symlink(install_path .. "/packages/eslint-lsp/node_modules/.bin/vscode-html-language-server", install_path .. "/bin/vscode-html-language-server")
         vim.uv.fs_symlink(install_path .. "/packages/eslint-lsp/node_modules/.bin/vscode-json-language-server", install_path .. "/bin/vscode-json-language-server")
@@ -66,6 +66,7 @@ function M.setup()
 
     vim.diagnostic.config({
         float = { scope = "cursor", source = true },
+        jump = { on_jump = function(_, bufnr) vim.diagnostic.open_float({ bufnr = bufnr, focus = false, border = "single" }) end },
         virtual_text = { prefix = "●", current_line = true },
         severity_sort = true,
         signs = {
@@ -90,8 +91,8 @@ function M.setup()
         group = vim.api.nvim_create_augroup("UserLspConfig", {}),
         callback = function(e)
             local client = assert(vim.lsp.get_client_by_id(e.data.client_id))
-            if client:supports_method("textDocument/foldingRange") then vim.wo.foldexpr = "v:lua.vim.lsp.foldexpr()" end
-            local opts = { buffer = e.buf }
+            if client:supports_method("textDocument/foldingRange") then vim.wo.foldexpr = vim.lsp.foldexpr end
+            local opts = { buf = e.buf }
             local diagnostic_win_id
             vim.keymap.set("n", "K", function()
                 if vim.tbl_contains({ "vim", "help" }, vim.o.filetype) then return vim.cmd.normal({ "K", bang = true }) end
@@ -103,17 +104,17 @@ function M.setup()
                     if diagnostic_win_id == nil then vim.lsp.buf.hover({ border = "single" }) end
                 end
             end, opts)
-            vim.keymap.set("x", "K", ":<C-u>help <C-r>=funcs#get_visual_selection()<CR><CR>", { buffer = e.buf, silent = true })
+            vim.keymap.set("x", "K", ":<C-u>help <C-r>=funcs#get_visual_selection()<CR><CR>", { buf = e.buf, silent = true })
             vim.keymap.set("n", "gd", "<Cmd>lua vim.lsp.buf.definition()<CR>", opts)
             vim.keymap.set("n", "gD", "<Cmd>lua vim.lsp.buf.type_definition()<CR>", opts)
             vim.keymap.set("n", "<leader>d", "<Cmd>lua vim.lsp.buf.implementation()<CR>", opts)
-            vim.keymap.set("n", "gr", "<Cmd>lua vim.lsp.buf.references()<CR>", { buffer = e.buf, nowait = true })
+            vim.keymap.set("n", "gr", "<Cmd>lua vim.lsp.buf.references()<CR>", { buf = e.buf, nowait = true })
             vim.keymap.set({ "n", "x" }, "<leader>a", "<Cmd>lua vim.lsp.buf.code_action()<CR>", opts)
             vim.keymap.set("n", "<leader>R", "<Cmd>lua vim.lsp.buf.rename()<CR>", opts)
-            vim.keymap.set("n", "ms", "<Cmd>lua vim.diagnostic.jump({ count = -1, float = { border = 'single' }, severity = { min = vim.diagnostic.severity[next(vim.diagnostic.get(0, { severity = vim.diagnostic.severity.ERROR })) ~= nil and 'ERROR' or 'HINT'] } })<CR>", opts)
-            vim.keymap.set("n", "md", "<Cmd>lua vim.diagnostic.jump({ count = 1, float = { border = 'single' }, severity = { min = vim.diagnostic.severity[next(vim.diagnostic.get(0, { severity = vim.diagnostic.severity.ERROR })) ~= nil and 'ERROR' or 'HINT'] } })<CR>", opts)
-            vim.keymap.set("n", "mS", "<Cmd>lua vim.diagnostic.jump({ count = -1, float = { border = 'single' } })<CR>", opts)
-            vim.keymap.set("n", "mD", "<Cmd>lua vim.diagnostic.jump({ count = 1, float = { border = 'single' } })<CR>", opts)
+            vim.keymap.set("n", "ms", "<Cmd>lua vim.diagnostic.jump({ count = -1, severity = { min = vim.diagnostic.severity[next(vim.diagnostic.get(0, { severity = vim.diagnostic.severity.ERROR })) ~= nil and 'ERROR' or 'HINT'] } })<CR>", opts)
+            vim.keymap.set("n", "md", "<Cmd>lua vim.diagnostic.jump({ count = 1, severity = { min = vim.diagnostic.severity[next(vim.diagnostic.get(0, { severity = vim.diagnostic.severity.ERROR })) ~= nil and 'ERROR' or 'HINT'] } })<CR>", opts)
+            vim.keymap.set("n", "mS", "<Cmd>lua vim.diagnostic.jump({ count = -1 })<CR>", opts)
+            vim.keymap.set("n", "mD", "<Cmd>lua vim.diagnostic.jump({ count = 1 })<CR>", opts)
             vim.keymap.set("n", "g<C-k>", "<Cmd>lua vim.lsp.buf.signature_help()<CR>", opts)
             vim.keymap.set("i", "<C-k>", "<Cmd>lua vim.lsp.buf.signature_help()<CR>", opts)
         end,

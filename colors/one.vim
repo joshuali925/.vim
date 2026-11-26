@@ -41,7 +41,7 @@ hi TabLine guifg=#abb2bf ctermfg=249 guibg=#3e4452 ctermbg=238 gui=none cterm=no
 hi TabLineFill guifg=#5c6370 ctermfg=241 guibg=#292c33 ctermbg=235 gui=none cterm=none
 hi TabLineSel guifg=#292c33 ctermfg=235 guibg=#8a8a8a ctermbg=245 gui=bold cterm=bold
 hi Title guifg=#abb2bf ctermfg=249 gui=bold cterm=bold
-hi Visual guibg=#3e4452 ctermbg=238
+hi Visual guifg=NONE guibg=#3e4452 gui=none ctermfg=NONE ctermbg=238 cterm=none
 hi WarningMsg guifg=#e06c75 ctermfg=168
 hi WildMenu guifg=#abb2bf ctermfg=249 guibg=#5c6370 ctermbg=241
 hi SignColumn guibg=#202326 ctermbg=16

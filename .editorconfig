@@ -9,6 +9,3 @@ align_continuous_rect_table_field = false
 align_if_branch = false
 align_array_table = false
 trailing_table_separator = smart
-
-[config/claude/settings.json]
-insert_final_newline = false

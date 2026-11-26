@@ -23,7 +23,7 @@ _fzf_command_completion() {
         compgen -c -- "$cur" 2>/dev/null | awk '!seen[$0]++' |
         fzf --reverse --height 12 --select-1 --exit-0
     )
-    printf '\e[5n'
+    if [[ -z $NIU_SHELL ]]; then printf '\e[5n'; fi  # niubash types \e[0n reply as [0n
 }
 
 # ------------------------------------
@@ -51,7 +51,7 @@ _fzf_argument_completion() {
             fi
         done
     )
-    printf '\e[5n'
+    if [[ -z $NIU_SHELL ]]; then printf '\e[5n'; fi
 }
 
 # ------------------------------------
@@ -168,7 +168,7 @@ _fzf_empty_line_completion() {
     else
         eval "$cmd"
     fi
-    printf '\e[5n'
+    if [[ -z $NIU_SHELL ]]; then printf '\e[5n'; fi
 }
 
 complete -E -F _fzf_empty_line_completion

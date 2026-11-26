@@ -86,15 +86,21 @@ function! funcs#edit_register() abort
 endfunction
 
 function! funcs#quit(buffer_mode, force) abort
-  let buf_len = len(getbufinfo({'buflisted': 1}))
   let has_nvim = has('nvim')
-  let win_len = has_nvim ? len(filter(nvim_list_wins(), 'nvim_win_get_config(v:val).relative == ""')) : winnr('$')  " exclude nvim floating windows
-  let sidebars = ['help', 'netrw', 'man', 'qf', 'neo-tree', 'gitsigns-blame', 'snacks_layout_box', 'snacks_picker_list', 'snacks_terminal', 'sidekick_terminal', 'kulala_ui.text']
-  let others_all_sidebars = win_len > 1 && len(filter(range(1, win_len), 'v:val != winnr() && index(sidebars, getbufvar(winbufnr(v:val), "&filetype")) >= 0')) == win_len - 1
-  let has_content = buf_len > 1 || bufname('%') != ''
-  if has_nvim && nvim_win_get_config(0).relative != ''  " floating window focused
+  if has_nvim && nvim_win_get_config(0).relative != ''
     quit
-  elseif (a:buffer_mode == 0 && a:force == 1) || (others_all_sidebars && !has_content)  " <leader>Q, or nothing left to edit and only sidebars remain
+    return
+  endif
+  let buf_len = len(getbufinfo({'buflisted': 1}))
+  let wins = gettabinfo(tabpagenr())[0].windows
+  if has_nvim
+    call filter(wins, 'nvim_win_get_config(v:val).relative == ""')
+  endif
+  let win_len = len(wins)
+  let sidebars = ['help', 'netrw', 'man', 'qf', 'neo-tree', 'gitsigns-blame', 'codediff-explorer', 'codediff-history', 'snacks_layout_box', 'snacks_picker_list', 'snacks_terminal']
+  let others_all_sidebars = win_len > 1 && len(filter(wins, 'v:val != win_getid() && index(sidebars, getbufvar(winbufnr(v:val), "&filetype")) >= 0')) == win_len - 1
+  let has_content = buf_len > 1 || bufname('%') != ''
+  if (a:buffer_mode == 0 && a:force == 1) || (others_all_sidebars && !has_content)
     if tabpagenr('$') == 1
       quitall
     else

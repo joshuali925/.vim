@@ -7,20 +7,22 @@ local function send_lines_to_terminal(lines)
     end
 end
 
-local function do_action_over_motion(callback)
-    local operatorfunc_save = vim.o.operatorfunc
-    _G.operatorfunc_custom = function()
-        local start = vim.api.nvim_buf_get_mark(0, "[")
-        local finish = vim.api.nvim_buf_get_mark(0, "]")
-        local lines = vim.api.nvim_buf_get_lines(0, start[1] - 1, finish[1], false)
-        callback(lines)
-        vim.o.operatorfunc = operatorfunc_save
-        _G.operatorfunc_custom = nil
-    end
-    vim.o.operatorfunc = "v:lua.operatorfunc_custom"
+local previous_operatorfunc
+
+local function send_motion_to_terminal()
+    vim.o.operatorfunc = previous_operatorfunc
+    previous_operatorfunc = nil
+    local start = vim.api.nvim_buf_get_mark(0, "[")
+    local finish = vim.api.nvim_buf_get_mark(0, "]")
+    send_lines_to_terminal(vim.api.nvim_buf_get_lines(0, start[1] - 1, finish[1], false))
 end
 
-function M.send_to_terminal() do_action_over_motion(send_lines_to_terminal) end
+function M.send_to_terminal()
+    local operatorfunc = vim.o.operatorfunc
+    if operatorfunc == send_motion_to_terminal then return end
+    previous_operatorfunc = operatorfunc
+    vim.o.operatorfunc = send_motion_to_terminal
+end
 
 function M.send_selection_to_terminal() send_lines_to_terminal({ M.get_visual_selection() }) end
 
@@ -32,6 +34,34 @@ end
 
 function M.get_visual_selection()
     return table.concat(vim.fn.getregion(vim.fn.getpos("'<"), vim.fn.getpos("'>"), { type = vim.fn.visualmode() }), "\n")
+end
+
+function M.cli_terminal(tool)
+    local opts = {
+        auto_insert = true,
+        win = {
+            position = "right",
+            width = 0.4,
+            keys = {
+                term_normal = false,
+                ["<C-p>"] = {
+                    function()
+                        local path = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(vim.fn.winbufnr(vim.fn.winnr() % vim.fn.winnr("$") + 1)), ":.")
+                        if vim.fn.filereadable(path) == 1 then vim.api.nvim_put("@" .. path .. " ", "c", false, true) end
+                    end,
+                    mode = { "n", "t" },
+                },
+            },
+        },
+    }
+    if not vim.fn.mode():match("^[vV\22]") then return require("snacks.terminal").toggle({ tool }, opts) end
+    local path = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":.")
+    if vim.fn.filereadable(path) ~= 1 then return end
+    vim.cmd.normal({ vim.keycode("<Esc>"), bang = true })
+    local first, last = vim.fn.line("'<"), vim.fn.line("'>")
+    local terminal = require("snacks.terminal").get({ tool }, opts):show()
+    terminal:focus()
+    vim.api.nvim_buf_call(terminal.buf, function() vim.api.nvim_put(("@%s#L%d%s "):format(path, first, first ~= last and "-" .. last or ""), "c", false, true) end)
 end
 
 function M.base64_decode(str)
@@ -121,7 +151,7 @@ function M.file_manager()
     local selection_path = vim.fn.tempname() -- os.tmpname() creates the empty file when called
     local exit_path = vim.env.HOME .. "/.vim/tmp/last_result"
     os.remove(exit_path)
-    local cmd = ([[yazi --cwd-file="%s" --chooser-file="%s" "%s"]]):format(exit_path, selection_path, curr ~= "" and curr or ".")
+    local cmd = { "yazi", "--cwd-file=" .. exit_path, "--chooser-file=" .. selection_path, curr ~= "" and curr or "." }
     local terminal = require("snacks.terminal").open(cmd, { auto_close = false, win = { height = 0.9, width = 0.9 } })
     local buf = terminal.buf -- terminal.buf is not available in TermClose callback
     local want_lazygit = false
@@ -129,7 +159,7 @@ function M.file_manager()
         want_lazygit = true
         vim.fn.jobstop(vim.bo[buf].channel)
         terminal:close()
-    end, { buffer = buf })
+    end, { buf = buf })
     vim.api.nvim_create_autocmd("TermClose", {
         once = true,
         callback = function(e)

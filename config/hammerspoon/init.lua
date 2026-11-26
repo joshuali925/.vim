@@ -5,7 +5,11 @@ hs.loadSpoon("EmmyLua")
 
 require("hs.ipc")
 require("keymaps")
-require("202020").init()
 
-HsConfigWatcher = hs.pathwatcher.new(hs.configdir, function(files) if hs.fnutils.some(files, function(f) return f:sub(-4) == ".lua" end) then hs.reload() end end):start()
+HsConfigWatcher = hs.pathwatcher.new(hs.configdir, function(files, flags)
+    for i, f in ipairs(files) do
+        local flag = flags[i] -- ignore cp reflinking files
+        if flag and f:sub(-4) == ".lua" and (flag.itemModified or flag.itemCreated or flag.itemRenamed or flag.itemRemoved) then return hs.reload() end
+    end
+end):start()
 hs.alert.show("Hammerspoon config loaded")

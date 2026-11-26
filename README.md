@@ -9,30 +9,24 @@ time bash -c "$(curl -fsSL https://raw.githubusercontent.com/joshuali925/.vim/HE
 ### Run bash with configs
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/joshuali925/.vim/HEAD/bin/bashrc)"
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/joshuali925/.vim/HEAD/local-bin/bashrc)"
 ```
 
 Without downloading external binaries
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/joshuali925/.vim/HEAD/bin/bashrc)" -- --no-binary-downloads
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/joshuali925/.vim/HEAD/local-bin/bashrc)" -- --no-binary-downloads
 ```
 
 <details>
 <summary>Without downloading anything</summary>
 
-Copy base64 on local machine from github
+Copy base64 on local machine, from local ~/.vim if run in `~` or `~/.vim`, otherwise from github
 
 ```bash
-curl -L -o- https://github.com/joshuali925/.vim/archive/master.tar.gz | tar xz -C /tmp --exclude=bin/busybox --exclude=config/surfingkeys.js --exclude=config/hammerspoon --exclude=config/nvim --exclude=config/zsh
-echo "mkdir -p ~/.vim; base64 -d <<<$(tar cJf - -C /tmp .vim-master | base64 | tr -d '\r\n') | tar xvJ -C \"\$HOME/.vim\" --strip-components=1 && ~/.vim/bin/bashrc --no-binary-downloads" | pbcopy
-rm -rf /tmp/.vim-master
-```
-
-or copy from local ~/.vim directory
-
-```bash
-echo "mkdir -p ~/.vim; base64 -d <<<$(cd ~/.vim > /dev/null 2>&1; git ls-files -- ':!bin/busybox' ':!config/surfingkeys.js' ':!config/hammerspoon' ':!config/nvim' ':!config/zsh' | tar cJf - -T - | base64 | tr -d '\r\n') | tar xvJ -C \"\$HOME/.vim\" && ~/.vim/bin/bashrc --no-binary-downloads" | pbcopy
+case $PWD in ~|~/.vim) src=~/.vim ;; *) src=.vim-master && curl -fsSL https://github.com/joshuali925/.vim/archive/master.tar.gz | tar xz ;; esac
+echo "mkdir -p ~/.vim; base64 -d <<<$(cd "$src" && { [ "$src" = ~/.vim ] && git ls-files || find . ! -type d; } | tar cJf - --exclude={bin,config/surfingkeys.js,config/hammerspoon,config/nvim,config/zsh,config/claude,config/wezterm,config/snippets,config/herdr} -T - | base64 | tr -d '\r\n') | tar xvJ -C \"\$HOME/.vim\" && ~/.vim/local-bin/bashrc --no-binary-downloads" | pbcopy
+[ "$src" = ~/.vim ] || rm -rf "$src"
 ```
 
 paste and run in target machine. To transfer through ssh, change `pbcopy` to `ssh <host> bash`.
@@ -44,7 +38,7 @@ paste and run in target machine. To transfer through ssh, change `pbcopy` to `ss
 ```bash
 docker run -e TERM --network host -w /root -it --rm alpine:edge sh -uelic '
   apk add curl bash vim
-  bash -c "$(curl -fsSL https://raw.githubusercontent.com/joshuali925/.vim/HEAD/bin/bashrc)"'
+  bash -c "$(curl -fsSL https://raw.githubusercontent.com/joshuali925/.vim/HEAD/local-bin/bashrc)"'
 ```
 
 ### Windows (PowerShell)
@@ -72,14 +66,12 @@ Maccy -> Preferences -> Hotkey -> control-shift-v
                      -> Paste automatically (command-shift-enter pastes without formatting)
                      -> History size 999
 
-BetterTouchTool -> Settings -> Trackpad -> Swipes -> 3 & 4 Finger Swipes -> Set all sensitivity to 0.12
-
 DarkModeBuddy -> Go Dark When Ambient Light Falls Below: 3
               -> Delay Time: 30s
 
 Handy -> General -> Transcribe -> change to right cmd
 
-Karabiner Cygnus rules: ln -s ~/.vim/config/hammerspoon/cygnus-karabiner.json ~/.config/karabiner/assets/complex_modifications/
+Keyboard specific rules: ln -s ~/.vim/config/hammerspoon ~/.hammerspoon; ln -s ~/.vim/config/hammerspoon/karabiner.json ~/.config/karabiner/assets/complex_modifications/
 Karabiner-Elements -> Complex Modifications -> Add predefined rule -> Enable All
 ```
 

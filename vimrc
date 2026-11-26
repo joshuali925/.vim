@@ -70,10 +70,8 @@ xnoremap a<Space> aW
 onoremap a<Space> aW
 xnoremap il ^og_
 onoremap il <Cmd>normal vil<CR>
-xnoremap al 0o$
+xnoremap al GoggV
 onoremap al <Cmd>normal val<CR>
-xnoremap ae GoggV
-onoremap ae <Cmd>normal vae<CR>
 xnoremap if v%va)ob
 onoremap if <Cmd>normal vif<CR>
 xnoremap a5 iw%
@@ -97,7 +95,6 @@ noremap <Up> gk
 inoremap <Home> <C-o>g^
 inoremap <End> <C-o>g$
 inoremap <C-_> <C-o>u
-nnoremap Q q
 xnoremap @q :normal! @q<CR>
 xnoremap @@ :normal! @@<CR>
 nnoremap ( <C-o>
@@ -265,7 +262,6 @@ xnoremap ig <Cmd>call plugins#gitdiff#Select()<CR>
 nnoremap <C-]> <Cmd>call funcs#ctags()<CR>
 nnoremap <leader><C-]> <Cmd>call funcs#ctags_create_and_jump()<CR>
 noremap <expr> 0 funcs#home()
-nnoremap q <Cmd>call plugins#picker#Buffers()<CR>
 nnoremap c@ <Cmd>call funcs#edit_register()<CR>
 nnoremap U <Cmd>execute 'earlier ' . v:count1 . 'f'<CR>
 xnoremap g/ <Esc>/\%><C-r>=line("'<") - 1<CR>l\%<<C-r>=line("'>") + 1<CR>l
@@ -282,7 +278,7 @@ nnoremap <leader>r <Cmd>execute funcs#get_run_command()<CR>
 nnoremap <C-p> <Cmd>call plugins#picker#Files()<CR>
 xnoremap <C-p> :<C-u>call plugins#picker#Files(funcs#get_visual_selection())<CR>
 nnoremap <leader>ff :find<Space>
-nnoremap <leader>fb :buffers<CR>:buffer<Space>
+nnoremap <leader>fb <Cmd>call plugins#picker#Buffers()<CR>
 nnoremap <leader>fm <Cmd>call plugins#picker#Oldfiles(0)<CR>
 nnoremap <leader>fs <Cmd>call plugins#picker#GitStatus()<CR>
 nnoremap <Tab> <Cmd>call plugins#picker#Oldfiles(1)<CR>
