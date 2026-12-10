@@ -97,7 +97,7 @@ function! funcs#quit(buffer_mode, force) abort
     call filter(wins, 'nvim_win_get_config(v:val).relative == ""')
   endif
   let win_len = len(wins)
-  let sidebars = ['help', 'netrw', 'man', 'qf', 'neo-tree', 'gitsigns-blame', 'codediff-explorer', 'codediff-history', 'snacks_layout_box', 'snacks_picker_list', 'snacks_terminal']
+  let sidebars = ['help', 'netrw', 'man', 'qf', 'neo-tree', 'gitsigns-blame', 'codediff-explorer', 'codediff-history', 'snacks_layout_box', 'snacks_picker_list', 'snacks_terminal', 'http_response']
   let others_all_sidebars = win_len > 1 && len(filter(wins, 'v:val != win_getid() && index(sidebars, getbufvar(winbufnr(v:val), "&filetype")) >= 0')) == win_len - 1
   let has_content = buf_len > 1 || bufname('%') != ''
   if (a:buffer_mode == 0 && a:force == 1) || (others_all_sidebars && !has_content)
@@ -210,6 +210,7 @@ function! funcs#get_run_command() abort
   endif
   let run_command['html'] = 'silent !open "$(VIM_FILEPATH)"'
   let run_command['xhtml'] = 'silent !open "$(VIM_FILEPATH)"'
+  let run_command['http'] = 'lua require("http").run()'
   let run_command['csv'] = "lua require('utils').term_exec([[ csvq '" . file . "'\nselect * from t limit 1;]])"
   let run_command['markdown'] = $SSH_CLIENT == '' ? 'lua vim.cmd.LivePreview("close"); vim.cmd.LivePreview("start")' : 'lua vim.cmd.LivePreview("close"); vim.cmd.LivePreview("start"); vim.net.request("https://checkip.amazonaws.com", {}, function(err, res) if not err then vim.schedule(function() vim.fn.setreg("+", vim.trim(res.body) .. ":5500/" .. vim.fn.expand("%:.")); vim.notify("Copied markdown preview URL") end) end end)'
   return get(run_command, &filetype, '') . get(b:, 'args', '')

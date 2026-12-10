@@ -20,4 +20,4 @@ Describe only the final state. Don't reference what was removed, replaced, or wh
 
 # Commits
 
-When a task changes files and its checks pass, commit before ending your turn.
+Follow explicit instructions about whether to commit. Otherwise, use your judgment based on what the change accomplishes. Commit a complete feature or bug fix that is self-contained, and leave small edits that are part of ongoing work uncommitted.

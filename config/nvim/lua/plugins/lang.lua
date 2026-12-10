@@ -106,12 +106,12 @@ return {
             vim.cmd.TSUpdate()
         end,
         config = function()
-            vim.opt.runtimepath:prepend(vim.fn.stdpath("data") .. "/site/pack/core/opt/nvim-treesitter/runtime")            -- add queries for built-in parsers (:=vim.api.nvim_get_runtime_file("parser/*", true))
-            local installed = vim.list_extend(require("nvim-treesitter").get_installed(), { "c", "diff", "lua", "markdown", "markdown_inline", "query", "vim", "vimdoc" })
-            local to_install = vim.tbl_filter(function(lang) return not vim.tbl_contains(installed, lang) end, { "jsdoc" }) -- parsers that won't be installed on demand
-            if #to_install > 0 then
-                vim.list_extend(installed, to_install)
-                require("nvim-treesitter").install(to_install)
+            local bundled = { c = true, diff = true, lua = true, markdown = true, markdown_inline = true, query = true, vim = true, vimdoc = true }
+            local installed = require("nvim-treesitter").get_installed()
+            local force_install = vim.tbl_filter(function(lang) return not vim.tbl_contains(installed, lang) end, { "jsdoc" }) -- parsers that won't be installed on demand
+            if #force_install > 0 then
+                vim.list_extend(installed, force_install)
+                require("nvim-treesitter").install(force_install)
             end
             local available = {}
             local indent_exclude = { zsh = true, gitconfig = true }
@@ -120,14 +120,15 @@ return {
                 group = vim.api.nvim_create_augroup("TreesitterSetup", { clear = true }),
                 callback = function(event)
                     local lang = vim.treesitter.language.get_lang(event.match)
-                    if not available[lang] then return end
+                    if not (bundled[lang] or available[lang]) then return end
                     local ts_toggle = function(enable)
                         if enable == nil then enable = not vim.treesitter.highlighter.active[event.buf] end
                         vim.treesitter[enable and "start" or "stop"](event.buf, enable and lang or nil)
+                        if bundled[lang] then return end
                         vim.bo[event.buf].indentexpr = enable and not indent_exclude[lang] and require("nvim-treesitter").indentexpr or ""
                     end
                     vim.keymap.set("n", "yot", ts_toggle, { buf = event.buf })
-                    if vim.tbl_contains(installed, lang) then return ts_toggle(true) end
+                    if bundled[lang] or vim.tbl_contains(installed, lang) then return ts_toggle(true) end
                     table.insert(installed, lang)
                     require("nvim-treesitter").install(lang):await(function(err) if not err and vim.api.nvim_buf_is_loaded(event.buf) then ts_toggle(true) end end)
                 end,

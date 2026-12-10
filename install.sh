@@ -228,7 +228,7 @@ install-kiri() {
 install-user() {
   local name="${1:-}" home path entry
   if [[ -z $name ]]; then echo "usage: bash $0 install user-<name>" >&2; exit 1; fi
-  local -a links=("$HOME"/.local/bin/* "$HOME"/{.local/lib/nvim,.local/share/nvim/site,.local/share/nvim/mason,.config/tmux/plugins,.terminfo}) copies=(.local/zim .cache/p10k-term/gitstatus) readable sudo=(command) as
+  local -a links=("$HOME"/.local/bin/* "$HOME"/{.local/lib/nvim,.local/share/nvim/site,.local/share/nvim/mason,.config/tmux/plugins,.terminfo}) copies=(.local/zim .cache/p10k-term/gitstatus .config/mise/config.toml) readable sudo=(command) as
   if [[ $PLATFORM = darwin ]]; then
     home="$HOME/sandbox/$name"
     local prefix=$(brew --prefix) launcher="$HOME/.local/bin/sandbox-$name"
@@ -262,8 +262,8 @@ EOF
       for path in "${readable[@]}"; do if [[ $entry/ = "$path"/* ]]; then continue 2; fi; done
       if [[ $entry =~ ^"$HOME"(/[^/]+){1,3} ]]; then readable+=("${BASH_REMATCH[0]}"); fi
     done
-    for path in "${readable[@]}"; do while [[ $path != "$HOME" ]]; do path=${path%/*}; chmod g+x "$path"; done; done
-    chmod -R g+rX "${readable[@]}"
+    for path in "${readable[@]}"; do while [[ $path != "$HOME" ]]; do path=${path%/*}; chmod -c g+x "$path"; done; done
+    chmod -Rc g+rX "${readable[@]}"
     sudo mkdir -m 700 "$home/.vim" "$home/.ssh"
     if [[ -f ~/.ssh/authorized_keys ]]; then sudo cp ~/.ssh/authorized_keys "$home/.ssh/"; fi
   fi
@@ -276,12 +276,14 @@ EOF
     "${as[@]}" mkdir -p "$(dirname "${path/#"$HOME"/$home}")"
     "${as[@]}" ln -sT "$path" "${path/#"$HOME"/$home}"
   done
-  if [[ -x ~/.local/bin/mise ]]; then "${as[@]}" "$home/.local/bin/mise" -C "$home" settings set shared_install_dirs "$HOME/.local/share/mise/installs"; fi
+  if [[ -x ~/.local/bin/mise ]]; then
+    "${as[@]}" "$home/.local/bin/mise" -C "$home" settings set shared_install_dirs "$HOME/.local/share/mise/installs"
+    "${as[@]}" "$home/.local/bin/mise" -C "$home" reshim
+  fi
   if [[ $PLATFORM = darwin ]]; then
     log "Created sandbox $home, enter with ${YELLOW}sandbox-$name${CYAN}, delete with ${YELLOW}sandbox-$name --delete"
   else
-    log "Created user $name, log in with ${YELLOW}ssh $name@localhost${CYAN} or ${YELLOW}sudo su - $name"
-    log "Grant sudo with ${YELLOW}sudo usermod -aG $(if getent group sudo > /dev/null; then echo sudo; else echo wheel; fi) $name${CYAN}, delete with ${YELLOW}sudo pkill -u $name; pidwait -u $name; sudo userdel -r $name"
+    log "Created user $name, log in with ${YELLOW}sudo su - $name${CYAN}, grant sudo with ${YELLOW}sudo usermod -aG $(if getent group sudo > /dev/null; then echo sudo; else echo wheel; fi) $name${CYAN}, delete with ${YELLOW}sudo pkill -u $name; pidwait -u $name; sudo userdel -r $name"
   fi
 }
 
@@ -448,14 +450,14 @@ install-claude-code() {
   claude plugin install code-review@claude-plugins-official
   claude plugin install skill-creator@claude-plugins-official
   claude plugin install typescript-lsp@claude-plugins-official
-  claude plugin marketplace add ayghri/i-have-adhd && claude plugin install i-have-adhd@i-have-adhd && claude plugin disable i-have-adhd
-  claude plugin marketplace add nextlevelbuilder/ui-ux-pro-max-skill && claude plugin install ui-ux-pro-max@ui-ux-pro-max-skill && claude plugin disable ui-ux-pro-max
   # https://github.com/phuryn/pm-skills
   # npx -y skills add mattpocock/skills --agent claude-code --yes --global
   # npx -y skills add blader/humanizer --agent claude-code --yes --global
   # npx -y skills add danyuchn/asd-ste100-skill --agent claude-code --yes --global
+  # npx -y skills add ayghri/i-have-adhd --agent claude-code --yes --global
   # npx -y skills add GoogleChrome/modern-web-guidance --agent claude-code --yes
   # npx -y skills add Leonxlnx/taste-skill --agent claude-code --yes
+  # npx -y skills add nextlevelbuilder/ui-ux-pro-max-skill --agent claude-code --yes
   # npx -y skills add zarazhangrui/frontend-slides --agent claude-code --yes
   # npx -y skills add tt-a1i/archify --agent claude-code --yes  # alternative: https://github.com/yizhiyanhua-ai/fireworks-tech-graph, https://github.com/oh-my-mermaid/oh-my-mermaid
   # npx -y skills add heygen-com/hyperframes --agent claude-code --yes  # alternative?: alchaincyf/huashu-design, https://github.com/aaitor/skill-video-studio
@@ -467,7 +469,7 @@ install-claude-code() {
   log "Installing MCPs and bedrock key.."
   claude mcp add --scope user --transport http context7 https://mcp.context7.com/mcp
   if install-google-chrome 2> /dev/null; then
-    npm install -g chrome-devtools-mcp@latest
+    npm install -g chrome-devtools-mcp@latest  # or https://github.com/aeroxy/chrome-devtools-cli
     if [[ $PLATFORM = darwin ]]; then
       link-file ~/.vim/config/claude/optional-skills/chrome-profile ~/.claude/skills/chrome-profile --relative
       claude mcp add -s user chrome-profile -- chrome-devtools-mcp --browserUrl http://127.0.0.1:9222 --no-usage-statistics
@@ -486,17 +488,6 @@ install-claude-code() {
     echo '{"env":{"AWS_BEARER_TOKEN_BEDROCK":""}}' | sudo tee "$managed_settings"
     log "${BG_RED}TODO${CYAN}: update bedrock key in ${YELLOW}$managed_settings"
   fi
-}
-
-install-pi() {
-  log "Installing pi and plugins.."
-  curl -fsSL https://pi.dev/install.sh | sh
-  pi install npm:pi-token-speed  # for omp: omp plugin install @aisensiy/pi-live-speed
-  pi install npm:pi-input-history
-  pi install npm:pi-powerline-footer
-  pi install npm:pi-web-access
-  pi install npm:pi-goal-x
-  log "Installed pi and plugins"
 }
 
 install-k3s() {

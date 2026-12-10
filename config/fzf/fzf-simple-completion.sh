@@ -23,6 +23,7 @@ _fzf_command_completion() {
         compgen -c -- "$cur" 2>/dev/null | awk '!seen[$0]++' |
         fzf --reverse --height 12 --select-1 --exit-0
     )
+    [[ -n $COMPREPLY ]] || COMPREPLY=()
     if [[ -z $NIU_SHELL ]]; then printf '\e[5n'; fi  # niubash types \e[0n reply as [0n
 }
 
@@ -162,18 +163,19 @@ complete -r
 # =======================================================
 # customized
 _fzf_empty_line_completion() {
-    local cmd=$(__fzf_cd__)
-    if [[ $cmd = 'builtin cd'* ]]; then
-        COMPREPLY=" $cmd"  # cd inside function will not update prompt
-    else
-        eval "$cmd"
+    local dir
+    dir=$(__fzf_cd_select)
+    if [[ -d $dir ]]; then
+        printf -v COMPREPLY ' builtin cd -- %q' "$(builtin cd -- "$dir" && builtin pwd)"  # cd inside function will not update prompt
+    elif [[ -n $dir ]]; then
+        "$EDITOR" -- "$dir"
     fi
     if [[ -z $NIU_SHELL ]]; then printf '\e[5n'; fi
 }
 
 complete -E -F _fzf_empty_line_completion
 if [[ ${BASH_VERSINFO[0]} -ge 5 ]]; then
-    complete -I -F _fzf_command_completion
+    complete -I -o default -F _fzf_command_completion
 fi
 if [[ -n $BASH_COMPLETION_LOADED ]]; then
     complete -o default -o nospace -D -F _fzf_argument_completion

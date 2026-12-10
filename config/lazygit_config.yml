@@ -60,6 +60,7 @@ keybinding:
     prevScreenMode: _
     nextScreenMode: =
     undo: u
+    showCommitMessage: z
     redo: <c-r>
   files:
     expandAll: <disabled>

@@ -195,7 +195,8 @@ vim.keymap.set("x", "<C-n>", function()
     vim.api.nvim_buf_set_extmark(0, multicursor_ns, start[2] - 1, math.max(0, start[3] - 1), {})
     vim.api.nvim_feedkeys("gn", "ni", false)
 end)
-vim.keymap.set("n", "<C-c>", ("<C-c><Cmd>nohlsearch<Bar>call nvim_buf_clear_namespace(0, %d, 0, -1)<CR>"):format(multicursor_ns))
+vim.keymap.set({ "n", "x" }, "<Esc>", ("<Esc><Cmd>call nvim_buf_clear_namespace(0, %d, 0, -1)<CR>"):format(multicursor_ns))
+vim.keymap.set("n", "<C-c>", "<C-c><Cmd>nohlsearch<CR>")
 vim.keymap.set("n", "<C-w><C-c>", "<Esc>")
 vim.keymap.set("n", "<C-w><", "<C-w><<C-w>", { remap = true })
 vim.keymap.set("n", "<C-w>>", "<C-w>><C-w>", { remap = true })
@@ -297,6 +298,7 @@ vim.api.nvim_create_autocmd("BufEnter", { group = "AutoCommands", pattern = "ter
 vim.api.nvim_create_user_command("SetRunCommand", "if '<bang>' != '' | let b:RunCommand = <q-args> | else | let g:RunCommand = <q-args> | endif", { complete = "file", nargs = "*", bang = true })
 vim.api.nvim_create_user_command("S", [[execute 'botright new | setlocal buftype=nofile bufhidden=wipe nobuflisted noswapfile | let b:RunCommand = "write !python3 -i" | if <range> != 0 | setlocal filetype=' . &filetype . ' | put =getbufline(' . bufnr() . ', <line1>, <line2>) | resize ' . min([<line2>-<line1>+2, &lines * 2/5]) . '| else | resize ' . min([15, &lines * 2/5]) . '| endif' | if '<bang>' != '' | execute 'read !' . <q-args> | else | execute "put =execute('" . <q-args> . "')" | endif | 1d]], { complete = "command", nargs = "*", range = true, bang = true })
 vim.api.nvim_create_user_command("W", [[call mkdir(expand('%:p:h'), 'p') | if '<bang>' == '' | execute 'write !sudo tee "%" > /dev/null' | else | let [t, p, b] = [tempname(), expand('%:p'), bufnr()] | execute 'silent write! ' . fnameescape(t) | botright 10new | execute 'terminal sudo tee ' . shellescape(p) . ' < ' . shellescape(t) . ' >/dev/null' | execute 'autocmd TermClose <buffer> ++once call delete("' . t . '") | call setbufvar(' . b . ', "&modified", 0) | bdelete!' | startinsert | endif]], { bang = true })
+vim.api.nvim_create_user_command("CopyCurl", "lua require('http').copy()", {})
 vim.api.nvim_create_user_command("Notifications", "normal! g<", {})
 vim.api.nvim_create_user_command("SessionSave", "execute 'mksession! ' . stdpath('data') . '/session_' . <q-args> . '.vim' | lua vim.notify('Session saved to \"' .. vim.fn.stdpath('data') .. '/session_' .. <q-args> .. '.vim\"', vim.log.levels.INFO, { title = 'Session' })", { nargs = "*", complete = "customlist,funcs#get_session_names" })
 vim.api.nvim_create_user_command("SessionLoad", "execute 'source ' . stdpath('data') . '/session_' . <q-args> . '.vim' | lua vim.notify('Loaded session from \"' .. vim.fn.stdpath('data') .. '/session_' .. <q-args> .. '.vim\"', vim.log.levels.INFO, { title = 'Session' })", { nargs = "*", complete = "customlist,funcs#get_session_names" })
@@ -305,9 +307,9 @@ vim.api.nvim_create_user_command("Rg", "call funcs#grep('rg --vimgrep', <q-args>
 vim.api.nvim_create_user_command("RgRegex", "lua require('snacks.picker').grep({regex = '<bang>' == '' and true or false, live = false, on_show = function() vim.cmd.stopinsert() end, search = <q-args>})", { nargs = "*", bang = true })
 vim.api.nvim_create_user_command("RgNoRegex", "lua require('snacks.picker').grep({regex = false, live = false, on_show = function() vim.cmd.stopinsert() end, search = <q-args>})", { nargs = "*" })
 vim.api.nvim_create_user_command("JoinWithChar", [[if <line1> < <line2> | keeppatterns <line1>,<line2>s/\s\+$//e | keeppatterns <line1>+1,<line2>s/^\s\+//e | if <q-args> != '' | silent keeppatterns <line1>,<line2>-1s/$/\=<q-args>/ | endif | <line1>,<line2>join! | endif]], { range = true, nargs = "?" })
-vim.api.nvim_create_user_command("Glow", "execute 'terminal glow %' | noremap <nowait> <buffer> d <C-d>| noremap <buffer> u <C-u>", {})
+vim.api.nvim_create_user_command("Glow", "execute 'terminal glow --width ' . winwidth(0) . ' %' | noremap <nowait> <buffer> d <C-d>| noremap <buffer> u <C-u>", {})
 vim.api.nvim_create_user_command("TSC", "compiler tsc | let &l:makeprg = stdpath('data') . '/mason/packages/typescript-language-server/node_modules/typescript/bin/tsc' | silent make --noEmit | copen", {})
-vim.api.nvim_create_user_command("JSON", [[if <range> != 0 | execute "'<,'>Prettier json" | else | keeppatterns %s/\n\+\%$//e | set shiftwidth=2 filetype=json | execute 'Prettier json' | endif]], { range = true })
+vim.api.nvim_create_user_command("JSON", [[if <range> != 0 | execute "normal! `<" | call search('\%V[[{]', 'cW') | execute "normal! v`>\e`>" | call search('\%V[]}]', 'bcW') | execute "normal! m>" | execute "'<,'>Prettier json" | else | keeppatterns %s/\n\+\%$//e | set shiftwidth=2 filetype=json | execute 'Prettier json' | endif]], { range = true })
 vim.api.nvim_create_user_command("SSE", [[setlocal filetype=markdown | %!jq -Rrj 'select(startswith("data:"))|sub("^data: ?";"")|(fromjson? // {role:"data",content:.})|..|objects|select(.type//.role//.function)|if .delta then .delta elif ((.type//"")|ascii_downcase|endswith("_end")) then "\n" else (.content//.message//.function.arguments//"") as $content|"[\(.type//.role//.function.name)]\(if $content=="" then "" else " \($content)" end)\n" end']], {})
 vim.api.nvim_create_user_command("DirDiff", function(opts)
     if vim.tbl_count(opts.fargs) ~= 2 then return vim.notify("DirDiff requires exactly two directory arguments", vim.log.levels.ERROR) end
@@ -369,7 +371,7 @@ vim.defer_fn(function()
                 echomsg = "msg",
                 echoerr = "pager",
                 ["^nvim%.completion$"] = "cmd",
-                list_cmd = "pager",
+                list_cmd = "msg",
                 lua_error = "pager",
                 lua_print = "msg",
                 ["^lsp%."] = "msg",

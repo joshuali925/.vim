@@ -147,11 +147,11 @@ function M.pick_filetypes(opts)
 end
 
 function M.file_manager()
-    local curr = vim.fn.expand("%")
+    local curr = vim.api.nvim_buf_get_name(0)
     local selection_path = vim.fn.tempname() -- os.tmpname() creates the empty file when called
     local exit_path = vim.env.HOME .. "/.vim/tmp/last_result"
     os.remove(exit_path)
-    local cmd = { "yazi", "--cwd-file=" .. exit_path, "--chooser-file=" .. selection_path, curr ~= "" and curr or "." }
+    local cmd = { "yazi", "--cwd-file=" .. exit_path, "--chooser-file=" .. selection_path, curr ~= "" and curr or vim.fn.getcwd() }
     local terminal = require("snacks.terminal").open(cmd, { auto_close = false, win = { height = 0.9, width = 0.9 } })
     local buf = terminal.buf -- terminal.buf is not available in TermClose callback
     local want_lazygit = false

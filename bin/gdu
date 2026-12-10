@@ -1,3 +1,4 @@
 #!/usr/bin/env bash
 source ~/.vim/bin/_install_from_github.sh
+# alternative: https://github.com/jordond/dfdu
 install-from-github gdu dundee/gdu linux_amd64 linux_arm64 darwin_amd64 darwin_arm64 --transform="s/^gdu.*/gdu/" "$@"

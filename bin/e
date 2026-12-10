@@ -1,0 +1,2648 @@
+#!/usr/bin/env python3
+
+# https://raw.githubusercontent.com/usepr/eva/ba746c3275c7638009db1c9662d5a5d524e1e496/eva.py
+
+# Tenets in priority order
+# 1. Keep the code small, elegant, maintainable, and avoid hacks, workarounds.
+# 2. Remove unnecessary code and handle only the edge cases EVA needs to support.
+# 3. Keep EVA's internal files and agent scratch files under .eva/ whenever possible.
+# 4. Write to disk only when needed.
+# 5. Keep startup fast.
+# 6. Keep runtime overhead low and throughput high.
+
+import argparse
+import atexit
+import bisect
+import codecs
+import contextlib
+import heapq
+import io
+import itertools
+import json
+import locale
+import os
+import re
+import select
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import unicodedata
+from collections import deque
+from functools import lru_cache, partial
+from pathlib import Path
+from types import SimpleNamespace
+
+# Use a *thinking model* served over the Responses API
+"""
+export EVA_BASE_URL=https://openrouter.ai/api/v1
+export EVA_MODEL_NAME=
+export EVA_API_KEY=
+"""
+EVA_BASE_URL = os.environ.get("EVA_BASE_URL", "http://localhost:8080/v1").rstrip("/")
+EVA_API_KEY = os.environ.get("EVA_API_KEY", "")
+COMMON_HEADER = {"User-Agent": "EVA", "Authorization": f"Bearer {EVA_API_KEY}"}
+
+def _local_model():
+    from urllib.parse import urlsplit
+    if urlsplit(EVA_BASE_URL).hostname not in ("localhost", "127.0.0.1", "::1"):
+        return {}
+    import urllib.request
+    req = urllib.request.Request(EVA_BASE_URL + "/models", headers=COMMON_HEADER)
+    with contextlib.suppress(Exception), urllib.request.urlopen(req, timeout=2) as resp:
+        return json.load(resp)["data"][0]
+    return {}
+
+LOCAL_MODEL = {} if os.environ.get("EVA_MODEL_NAME") else _local_model()
+EVA_MODEL_NAME = os.environ.get("EVA_MODEL_NAME") or LOCAL_MODEL.get("id", "")
+
+_TTY = sys.stdout.isatty()
+_INTERACTIVE = _TTY and sys.stdin.isatty()
+_DUMB_TERMINAL = os.environ.get("TERM") == "dumb"
+
+def _stream_write(text: str):
+    sys.stdout.write(text)
+    sys.stdout.flush()
+
+_COLOR = _TTY and not _DUMB_TERMINAL and not os.environ.get("NO_COLOR")
+_RESET = "\033[0m"
+
+def _paint(text, sgr, *, color=_COLOR):
+    start = f"\033[{sgr}m"
+    return start + text.replace(_RESET, _RESET + start) + _RESET if color else text
+
+_EVA_COLOR = "1;35"
+USER_PROMPT = f"{_paint('❯', '1;36')} "
+EVA_PROMPT = f"\n{_paint('●', _EVA_COLOR)} "
+_GRAY, _FAINT_GRAY, _BAND = (
+    ("38;5;245", "38;5;242", "1") if os.environ.get("COLORTERM") not in ("truecolor", "24bit") else
+    ("38;2;92;95;119", "38;2;124;127;147", "1;48;2;220;224;232") if os.environ.get("LIGHT_THEME") == "1" else
+    ("38;2;140;148;184", "38;2;115;122;162", "1;48;2;52;58;85"))
+
+def _dim(text):
+    return _paint(text, _GRAY)
+
+THINKING_PROMPT = f"\n{_dim('∴')} "
+
+def _notice(text, sgr="33", file=None):
+    print(_paint(f"  ! {text}", sgr), file=file or sys.stderr)
+
+def _term_size():
+    for stream in (sys.__stdout__, sys.__stderr__):
+        with contextlib.suppress(AttributeError, OSError, ValueError):
+            return os.get_terminal_size(stream.fileno())
+    return os.terminal_size((80, 24))
+
+def _term_width():
+    return _term_size().columns or 80
+
+_ANSI_RE = re.compile(r"\x1b\[([0-9;?]*)[ -/]*([@-~])")
+
+_TOKEN_RE = re.compile(_ANSI_RE.pattern + "|.\ufe0f?")
+
+def _clip(line, width):
+    line = _last_frame(_ANSI_RE.sub("", line)).replace("\t", "    ")
+    if line.isascii():
+        return line if len(line) <= width else line[:max(width - 1, 0)] + "…"
+    col, end, prev = 0, 0, " "
+    for i, ch in enumerate(line, 1):
+        col, prev = col + _width(ch, prev), ch
+        if col > width:
+            return line[:end] + "…"
+        end = i if col < width else end
+    return line
+
+def _last_frame(line):
+    return line.rstrip("\r").rpartition("\r")[2]
+
+def _tilde(path):
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path == home or path.startswith(home + os.sep) else path
+
+IS_WINDOWS = os.name == "nt"
+_VT_OUTPUT = not IS_WINDOWS
+if IS_WINDOWS:
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+else:
+    import fcntl
+    import termios
+IS_MACOS = sys.platform == "darwin"
+OS_NAME = "Windows" if IS_WINDOWS else ("macOS" if IS_MACOS else "Linux")
+
+def _can_repaint_stdout():
+    return _TTY and _VT_OUTPUT and not _DUMB_TERMINAL
+
+NIU = None
+if IS_WINDOWS:
+    NIU = next((exe for d in os.get_exec_path() if os.path.isabs(d)
+                and os.path.isfile(exe := os.path.join(d, "niu.exe"))), None)
+    SHELL = "bash" if NIU else "powershell"
+else:
+    SHELL = os.environ.get("EVA_SHELL") or ("zsh" if IS_MACOS else "bash")
+POWERSHELL = IS_WINDOWS and not NIU
+SHELL_ARGV = [NIU or SHELL, "-Command" if POWERSHELL else "-c"]
+_OUTPUT_ENCODING = "utf-8" if NIU else locale.getpreferredencoding(False)
+
+EVA_MAX_RETRY = 5
+EVA_RETRY_MAX_DELAY = 32.0
+EVA_READ_TIMEOUT = 300.0
+
+class LLMError(Exception): pass
+class ContextTooLargeError(LLMError): pass
+class StartupError(Exception): pass
+class ThinkRepeatError(Exception): pass
+
+class JobsFinished(Exception): pass
+
+class _RetryableError(Exception):
+    def __init__(self, message, retry_after=None, max_attempts=EVA_MAX_RETRY):
+        super().__init__(message)
+        self.retry_after, self.max_attempts = retry_after, max_attempts
+
+_ENABLE_PROCESSED_INPUT, _ENABLE_VIRTUAL_TERMINAL_INPUT, _ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0001, 0x0200, 0x0004
+
+@contextlib.contextmanager
+def _console_mode(stream, enable=0, disable=0):
+    """Windows console: set and clear mode flags of the console behind stream; yields whether the mode changed"""
+    if not IS_WINDOWS:
+        yield False
+        return
+    kernel32 = ctypes.windll.kernel32
+    mode = ctypes.c_uint32()
+    try:
+        handle = ctypes.c_void_p(msvcrt.get_osfhandle(stream.fileno()))
+    except (OSError, ValueError):
+        handle = None
+    if (handle is None or not kernel32.GetConsoleMode(handle, ctypes.byref(mode))
+            or not kernel32.SetConsoleMode(handle, (mode.value | enable) & ~disable)):
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        kernel32.SetConsoleMode(handle, mode.value)
+
+def _with_retry(fn):
+    for attempt in itertools.count(1):
+        try:
+            return fn()
+        except _RetryableError as e:
+            error, retry_after, max_attempts = e, e.retry_after, e.max_attempts
+        except (http.client.HTTPException, OSError) as e:
+            reason = e.reason if isinstance(e, urllib.error.URLError) else e
+            if isinstance(reason, ssl.SSLCertVerificationError):
+                raise LLMError(f"TLS certificate verification failed: {reason}")
+            error, retry_after, max_attempts = e, None, EVA_MAX_RETRY
+        if attempt >= max_attempts:
+            raise LLMError(f"LLM call failed after {attempt} attempts: {error}")
+        if retry_after is None:
+            import random
+            delay = min(4.0 ** (attempt - 1) + random.uniform(0, 0.5), EVA_RETRY_MAX_DELAY)
+        elif retry_after > EVA_RETRY_MAX_DELAY:
+            raise LLMError(f"{error} (the server asked to retry after {retry_after:.0f}s)")
+        else:
+            delay = retry_after
+        if sys.stderr.isatty():
+            _notice(f"LLM call failed (attempt {attempt}/{max_attempts}): {error}; retrying in {delay:.1f}s…", "31")
+        time.sleep(delay)
+
+def _request(method, path, body=None, headers=COMMON_HEADER, timeout=EVA_READ_TIMEOUT):
+    req = urllib.request.Request(EVA_BASE_URL + path, data=body, headers=headers, method=method)
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        return e
+
+def _read(resp):
+    with resp:
+        return resp.read().decode('utf-8', errors='replace')
+
+_CONTEXT_OVERFLOW_RE = re.compile(
+    r"prompt (?:is )?too long|input is too long|context[_ ](?:length|window|size)|too large for model"
+    r"|too many tokens|token limit exceeded|range of input length|request_too_large", re.I)
+_RATE_LIMIT_RE = re.compile(r"rate limit", re.I)
+
+def _open_llm(body):
+    resp = _request("POST", "/responses", body, {**COMMON_HEADER, "Content-Type": "application/json"})
+    status = resp.status
+    if status < 400:
+        return resp
+    raw = _read(resp)
+    if status == 413 or (status == 400 and _CONTEXT_OVERFLOW_RE.search(raw) and not _RATE_LIMIT_RE.search(raw)):
+        raise ContextTooLargeError(f"HTTP {status}: {raw[:500]}")
+    if status in (408, 429) or status >= 500:
+        retry_after = None
+        with contextlib.suppress(TypeError, ValueError):
+            retry_after = max(float(resp.headers.get("Retry-After")), 0.0)
+        raise _RetryableError(f"HTTP {status}: {raw[:300]}", retry_after)
+    raise LLMError(f"HTTP {status}: {raw[:500]}")
+
+DEFAULT_CONTEXT_LEN = 256_000
+
+def _context_len(model):
+    # vLLM: max_model_len; OpenRouter: context_length
+    return model.get("max_model_len") or model.get("context_length") or DEFAULT_CONTEXT_LEN
+
+def detect_model_len():
+    if LOCAL_MODEL:
+        return _context_len(LOCAL_MODEL)
+    try:
+        resp = _request("GET", "/models", timeout=10)
+        status, body = resp.status, _read(resp)
+    except Exception as e:
+        raise StartupError(f"cannot connect to {EVA_BASE_URL}; check EVA_BASE_URL.\nDetails: {e}")
+    if status == 401:
+        raise StartupError("the API key is invalid or unauthorized; check EVA_API_KEY.")
+    if status == 404:
+        return DEFAULT_CONTEXT_LEN
+    if status != 200:
+        raise StartupError(f"failed to fetch the model list (HTTP {status}): {body[:200]}")
+    try:
+        models = json.loads(body)['data']
+    except json.JSONDecodeError:
+        raise StartupError(f"the model list response is not valid JSON: {body[:200]}")
+    for model in models:
+        if model['id'] == EVA_MODEL_NAME:
+            return _context_len(model)
+    raise StartupError(f"model '{EVA_MODEL_NAME}' not found at {EVA_BASE_URL}; check EVA_MODEL_NAME.\n"
+                       f"Available models: {[model['id'] for model in models]}")
+
+COMPACT_THRESH = 0.85
+state = SimpleNamespace(
+    ask=False, chat_only=False, effort=None, busy=None, startup=None, base_instructions=None, memory_hints="", compact_panic=False,
+    last_usage=None, token_cap=0, total_tokens=0, total_cached=0, turn_output_tokens=0, turn_llm_seconds=0.0,
+    stream_chars=0, partial_reply=[], saved=([], None), autosave=False,
+)
+messages = []
+
+def _user_message(content, **metadata):
+    return {"role": "user", "content": content, **metadata}
+
+PROJECT_DIR = os.getcwd()
+AGENTS_FILE = os.path.join(PROJECT_DIR, "AGENTS.md")
+PROJECT_EVA_DIR = os.path.join(PROJECT_DIR, ".eva")
+HINT_FILE, SESSION_FILE, TOOL_OUTPUT_DIR = (os.path.join(PROJECT_EVA_DIR, n) for n in ("hints.md", "session.json", "tool-output"))
+
+ENV_TOOLS = (("python", "node", "git", "docker", "curl") if IS_WINDOWS else
+             ("python3", "python", "node", "npm", "git", "docker", "curl", "wget", "fdfind",
+              *(("brew", "xcode-select") if IS_MACOS else ()))) + ("rg", "fd")
+
+def _collect_project_context():
+    sections = [SYSTEM_PROMPT, f"Today is {time.strftime('%Y-%m-%d')}."]
+    if tools := ", ".join(tool for tool in ENV_TOOLS if shutil.which(tool)):
+        sections.append(f"Installed commands include {tools}.")
+    if rules := _read_or_empty(AGENTS_FILE):
+        sections.append(f"# Rules from {AGENTS_FILE}; follow them strictly\n<rules>\n{rules}\n</rules>")
+    return "\n\n".join(sections), _read_or_empty(HINT_FILE)
+
+def _output_budget():
+    """Characters of a tool output or attachment kept in the conversation"""
+    return min(20_000, state.token_cap // 10)
+
+SEARCH_HINT = "Select-String -LiteralPath FILE -Pattern PATTERN" if POWERSHELL else "grep -n PATTERN FILE"
+READ_RANGE_HINT = ("$i = A; Get-Content -LiteralPath FILE | Select-Object -Skip (A-1) -First (B-A+1) | ForEach-Object { \"$i`t$_\"; $i++ }"
+                   if POWERSHELL else "nl -ba FILE | sed -n 'A,Bp'")
+MKDIR_HINT = "New-Item -ItemType Directory -Force .eva" if POWERSHELL else "mkdir -p .eva"
+
+MACOS_PROMPT_NOTE = """
+- Quote paths.
+- Ask the human before sudo, deleting files, changing shell config, installing software, or network downloads."""
+NIU_PROMPT_NOTE = """
+- In niubash, use C:/... paths and run Windows programs like python.exe directly."""
+
+SYSTEM_PROMPT = f"""You are a coding agent using {EVA_MODEL_NAME} on {OS_NAME} in {PROJECT_DIR}. Finish and verify the task.
+
+- Use `.eva/` for temporary files, notes, downloads, and reference repos whenever possible. Create it with `{MKDIR_HINT}` when needed, and reuse those files across sessions.
+- Read file ranges with `{READ_RANGE_HINT}`.
+- Group independent calls in one reply.
+- Use edit for targeted changes, write for new files or full rewrites, and scripts for bulk mechanical changes.
+- Prefer facts from the task and project files over assumptions.{MACOS_PROMPT_NOTE if IS_MACOS else NIU_PROMPT_NOTE if NIU else ""}"""
+
+COMPACT_PROMPT = f"""[CONTEXT FULL] The conversation is about to be compacted. Without asking the human anything:
+1. Write the task state to a notes file in {PROJECT_EVA_DIR} with these sections: Goal; Constraints and preferences from the human; Done; In progress; Blocked; Key decisions, each with a brief reason; Next steps; Critical context. Keep exact file paths, function names, commands, and error messages. If the file exists, keep what is still true and move finished items to Done.
+2. Write knowledge that will help future tasks to a knowledge file there, each item as [Trigger] when it applies and [Content] what to do.
+3. Call leave_memory_hints with short hints saying which files to reread and when.
+Update existing files rather than duplicating them. Afterwards only the hints, the human's last request, the files you changed with edit or write, and your recent messages remain; older tool output is truncated."""
+
+TOOL_ABORTED = "The user aborted this tool run"
+TOOL_REFUSED = "The user declined this tool call"
+REPEAT_NOTICE = "repeated thinking detected; reply discarded"
+GOAL_MARKER = "__TASK_FINISHED__"
+
+def _tool_schema(name, description, properties, required):
+    return {"type": "function", "name": name, "description": description,
+            "parameters": {"type": "object", "properties": properties, "required": required}}
+
+_PATH_PARAM = {"type": "string", "description": "Project-relative or absolute file path"}
+_EDIT_PROPERTIES = {"old_string": {"type": "string"}, "new_string": {"type": "string"}}
+_EDIT_ITEM = {"type": "object", "properties": _EDIT_PROPERTIES, "required": list(_EDIT_PROPERTIES)}
+_TIMEOUT_SCOPE = "the process tree" if IS_WINDOWS else "the process group, including background jobs in it"
+TOOLS = [
+    _tool_schema("run_command",
+                 f"Run `{SHELL} {SHELL_ARGV[1]} <command>` in a fresh shell at the project root. Returns exit code and combined output. "
+                 f"A timeout stops {_TIMEOUT_SCOPE}. Foreground capture ends when the shell exits. "
+                 "Start servers and persistent jobs with background=true in a separate call. "
+                 "It returns a PID and log path. To wait for a background job, end your reply: EVA resumes you with its exit status "
+                 "when it finishes, without human input. Do not poll, sleep, or block on it. Stop background jobs you no longer need. "
+                 f"On exit, EVA stops {'running background commands and their children' if IS_WINDOWS else 'background process groups'}. "
+                 "Long output shows the start and end and gives the full log path.",
+                 {"command": {"type": "string", "description": "Shell command"},
+                  "timeout": {"type": "number", "description": "Positive foreground timeout in seconds (default 300)"},
+                  "background": {"type": "boolean", "description": "Detach and return immediately"}}, ["command"]),
+    _tool_schema("edit",
+                 "Edit one file. Copy each old_string exactly from the file, omitting displayed line numbers. "
+                 "Each match must be unique and disjoint in the original. Returns changed lines.",
+                 {"file_path": _PATH_PARAM, "edits": {"type": "array", "items": _EDIT_ITEM, "minItems": 1}}, ["file_path", "edits"]),
+    _tool_schema("write", "Create or overwrite a file, creating parents as needed.",
+                 {"file_path": _PATH_PARAM, "content": {"type": "string"}}, ["file_path", "content"]),
+]
+memory_hints_schema = _tool_schema("leave_memory_hints", "Replace memory hints and compact the conversation when asked.",
+                                   {"hints": {"type": "string"}}, ["hints"])
+
+def _editor_command(path):
+    return shlex.split(os.environ.get("EDITOR") or "vim") + [path]
+
+_PASTE_START, _PASTE_END = "\x1b[200~", "\x1b[201~"
+# xterm modifyOtherKeys (so Shift+Enter is distinguishable from Enter) and bracketed paste
+_KEYS_ON, _KEYS_OFF = "\033[>4;1m\033[?2004h", "\033[>4;0m\033[?2004l"
+# modifyOtherKeys sends CSI 27;mod;code~, the kitty/CSI-u encoding sends CSI code;mod u
+_MOD_KEY_RE = re.compile(r"\x1b\[(?:27;(\d+);(\d+)~|(\d+)(?:;(\d+))?u)")
+_PARTIAL_KEY_RE = re.compile(r"\x1b(?:O|\[[0-9;?]*)?")
+_WORD_RE, _BIGWORD_RE = re.compile(r"\W*\w*"), re.compile(r"\s*\S*")
+_CHAR_KEYS = {"\r": "enter", "\n": "newline", "\t": "tab", "\x7f": "backspace", "\x08": "backspace", "\x1f": "undo",
+              "\x01": "home", "\x02": "left", "\x05": "end", "\x06": "right"}
+_CSI_KEYS = {"A": "up", "B": "down", "C": "right", "D": "left", "H": "home", "F": "end",
+             "1~": "home", "7~": "home", "4~": "end", "8~": "end", "3~": "delete"}
+
+def _char_key(ch):
+    if ch in _CHAR_KEYS:
+        return _CHAR_KEYS[ch], ""
+    return ("c-" + chr(ord(ch) + 96), "") if ch < " " else ("text", ch)
+
+def _parse_key(s):
+    """Parse the key at the start of s into ((name, text), length); (None, 0) if s ends inside an escape sequence"""
+    if s[0] != "\x1b":
+        n = next((i for i, ch in enumerate(s) if ch < " " or ch == "\x7f"), len(s))
+        return (("text", s[:n]), n) if n else (_char_key(s[0]), 1)
+    if s.startswith(_PASTE_START):
+        end = s.find(_PASTE_END)
+        return (None, 0) if end < 0 else (("paste", s[len(_PASTE_START):end]), end + len(_PASTE_END))
+    if _PARTIAL_KEY_RE.fullmatch(s):
+        return None, 0
+    if m := _MOD_KEY_RE.match(s):
+        mods, code = (m[1], int(m[2])) if m[2] else (m[4] or "1", int(m[3]))
+        if code == 13:
+            return ("newline", ""), m.end()
+        return (_char_key(chr(code)) if mods in ("1", "2") and code < 0x110000 else ("ignore", "")), m.end()
+    if m := _ANSI_RE.match(s):
+        params = m[1].split(";")
+        name = _CSI_KEYS.get(params[0] + "~" if m[2] == "~" else m[2], "ignore")
+        return ({"left": "a-b", "right": "a-f"}.get(name, name) if len(params) > 1 else name, ""), m.end()
+    if s[1] == "O":
+        return (_CSI_KEYS.get(s[2], "ignore"), ""), 3
+    if s[1] in "\r\n":
+        return ("newline", ""), 2
+    if s[1] in "\x7f\x08":
+        return ("a-backspace", ""), 2
+    if s[1] in "\x1b[":
+        return ("escape", ""), 1
+    return ("a-" + s[1], ""), 2
+
+if IS_WINDOWS:
+    class _KeyEvent(ctypes.Structure):
+        _fields_ = [("down", wintypes.BOOL), ("repeat", wintypes.WORD), ("vk", wintypes.WORD),
+                    ("scan", wintypes.WORD), ("char", wintypes.WCHAR), ("state", wintypes.DWORD)]
+
+    # INPUT_RECORD, with the event union narrowed to KEY_EVENT_RECORD, its largest member
+    class _InputRecord(ctypes.Structure):
+        _fields_ = [("type", wintypes.WORD), ("key", _KeyEvent)]
+
+_KEY_EVENT, _ALT_OR_CTRL_PRESSED, _INFINITE = 1, 0x0F, 0xFFFFFFFF
+# Virtual-key code: CSI parameter and final byte
+_VK_KEYS = {0x23: "1F", 0x24: "1H", 0x25: "1D", 0x26: "1A", 0x27: "1C", 0x28: "1B", 0x2E: "3~"}
+
+def _key_event_text(key):
+    if key.char != "\0":
+        text = key.char
+    elif seq := _VK_KEYS.get(key.vk):
+        text = f"\x1b[{seq[0]}{';5' if key.state & _ALT_OR_CTRL_PRESSED else ''}{seq[1]}"
+    else:
+        return ""
+    return text * max(key.repeat, 1)
+
+def _accepts_vt_input():
+    with _console_mode(sys.stdin, enable=_ENABLE_VIRTUAL_TERMINAL_INPUT) as changed:
+        return changed
+
+class _Terminal:
+    """Raw keyboard input; Ctrl+C arrives as a key rather than a signal"""
+
+    def __init__(self):
+        self.out = next((stream for stream in (sys.stdout, sys.stderr) if stream.isatty()), None)
+        self.usable = bool(self.out) and sys.stdin.isatty() and not _DUMB_TERMINAL and (not IS_WINDOWS or _accepts_vt_input())
+        if not self.usable:
+            return
+        self.pending, self.modes = "", contextlib.ExitStack()
+        if IS_WINDOWS:
+            ctypes.windll.kernel32.CreateEventW.restype = wintypes.HANDLE
+            self.wake = ctypes.windll.kernel32.CreateEventW(None, False, False, None)
+        else:
+            self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+            self.wake, self.waker = os.pipe()
+            os.set_blocking(self.waker, False)
+            signal.signal(signal.SIGWINCH, lambda *_: self.wakeup())
+
+    def wakeup(self):
+        if not self.usable:
+            return
+        if IS_WINDOWS:
+            ctypes.windll.kernel32.SetEvent(self.wake)
+        else:
+            with contextlib.suppress(BlockingIOError):
+                os.write(self.waker, b"\0")
+
+    def __enter__(self):
+        if IS_WINDOWS:
+            # With VT input the console sends most special keys as the same escape sequences as a POSIX terminal
+            self.modes.enter_context(_console_mode(sys.stdin, enable=_ENABLE_VIRTUAL_TERMINAL_INPUT, disable=_ENABLE_PROCESSED_INPUT))
+        else:
+            fd = sys.stdin.fileno()
+            saved, mode = termios.tcgetattr(fd), termios.tcgetattr(fd)
+            mode[0] &= ~(termios.ICRNL | termios.IXON)
+            mode[3] &= ~(termios.ICANON | termios.ECHO | termios.ISIG | termios.IEXTEN)
+            mode[6][termios.VMIN], mode[6][termios.VTIME] = 1, 0
+            termios.tcsetattr(fd, termios.TCSANOW, mode)
+            self.modes.callback(termios.tcsetattr, fd, termios.TCSADRAIN, saved)
+        self.write(_KEYS_ON)
+        return self
+
+    def __exit__(self, *_):
+        self.write(_KEYS_OFF)
+        self.modes.close()
+
+    def write(self, text):
+        self.out.write(text)
+        self.out.flush()
+
+    @contextlib.contextmanager
+    def cooked(self):
+        self.__exit__()
+        try:
+            yield
+        finally:
+            self.__enter__()
+
+    def _fill(self, timeout):
+        if IS_WINDOWS:
+            return self._fill_console(timeout)
+        ready = select.select([sys.stdin.fileno(), self.wake], [], [], timeout)[0]
+        if not ready:
+            return False
+        if self.wake in ready:
+            os.read(self.wake, 512)
+            return False
+        if not (data := os.read(sys.stdin.fileno(), 65536)):
+            raise EOFError
+        self.pending += self.decoder.decode(data)
+        return True
+
+    def _fill_console(self, timeout):
+        """Read key events rather than getwch(), whose \\xe0 prefix for special keys is also a typed "à" """
+        kernel32, handle = ctypes.windll.kernel32, wintypes.HANDLE(msvcrt.get_osfhandle(sys.stdin.fileno()))
+        deadline = None if timeout is None else time.monotonic() + timeout
+        records, count, text = (_InputRecord * 64)(), wintypes.DWORD(), ""
+        handles = (wintypes.HANDLE * 2)(handle, self.wake)
+        while not text or "\ud800" <= text[-1] < "\udc00":
+            wait = _INFINITE if text or deadline is None else max(int((deadline - time.monotonic()) * 1000), 0)
+            if kernel32.WaitForMultipleObjects(2, handles, False, wait) != 0:  # console input, not wakeup() or timeout
+                break
+            kernel32.ReadConsoleInputW(handle, records, len(records), ctypes.byref(count))
+            text += "".join(_key_event_text(r.key) for r in records[:count.value] if r.type == _KEY_EVENT and r.key.down)
+        self.pending += text.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+        return bool(text)
+
+    def read(self, timeout=None):
+        """Return the keys typed so far, waiting up to timeout seconds for the first; [] if interrupted"""
+        keys = []
+        if self.pending or self._fill(timeout):
+            while self._fill(0):
+                pass
+            while self.pending:
+                key, n = _parse_key(self.pending)
+                if key is None:
+                    if self._fill(timeout if (paste := self.pending.startswith(_PASTE_START)) else 0.05):
+                        continue
+                    if paste:
+                        break
+                    key, n = ("escape", ""), 1
+                if key[0] != "ignore":
+                    keys.append(key)
+                self.pending = self.pending[n:]
+        # An Enter with more input right behind it is part of a paste
+        return [("newline", "") if key[0] == "enter" and i < len(keys) - 1 else key for i, key in enumerate(keys)]
+
+_TERM = _Terminal()
+
+@lru_cache(maxsize=4096)
+def _char_width(ch):
+    if ch == "\t":
+        return 4
+    if unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+
+def _width(ch, prev):
+    """The columns ch adds after prev: the emoji presentation selector widens a narrow symbol such as ❤ to 2"""
+    return int(_char_width(prev) == 1) if ch == "\ufe0f" else _char_width(ch)
+
+def _text_width(text):
+    text = _ANSI_RE.sub("", text)
+    if text.isascii() and text.isprintable():
+        return len(text)
+    return sum(map(_width, text, " " + text))
+
+@lru_cache(maxsize=512)
+def _wrap_text(line, indent, width):
+    """Wrap at whitespace when possible and return the rows and their source offsets."""
+    limit = max(width - indent, 1)
+    if line.isascii() and line.isprintable():
+        rows, starts, s = [], [], 0
+        while len(line) - s > limit:
+            e = s + limit
+            if line[e] != " " and (i := line.rfind(" ", s, e)) > s and line[s:i].strip():
+                e = i + 1
+            rows.append(line[s:e])
+            starts.append(s)
+            s = e
+            while s < len(line) and line[s] == " ":
+                s += 1
+        return (*rows, line[s:]), (*starts, s)
+    rows, starts, row = [], [0], []
+    col, split, has_word, hiding = 0, None, False, False
+    for match in _TOKEN_RE.finditer(line):
+        if (token := match[0]).startswith("\x1b"):
+            row.append(token)
+            continue
+        w, space = _text_width(token), token[0].isspace()
+        if space and (hiding or col and col + w > limit):
+            if not hiding:
+                rows.append("".join(row))
+                starts.append(None)
+                row, col, split, has_word, hiding = [], 0, None, False, True
+            starts[-1] = match.end()
+            continue
+        hiding = False
+        while w and col and col + w > limit:
+            cut, start, used = split if split and not space else (len(row), match.start(), col)
+            rows.append("".join(row[:cut]))
+            starts.append(start)
+            row, col, split = row[cut:], col - used, None
+            has_word = bool(col)
+        col += w
+        row.append(token.replace("\t", "    "))
+        if space and has_word:
+            split = len(row), match.end(), col
+        has_word |= not space
+    return (*rows, "".join(row)), tuple(starts)
+
+def _line_bounds(t, i):
+    return t.rfind("\n", 0, i) + 1, len(t) if (end := t.find("\n", i)) < 0 else end
+
+def _word_start(t, c, word=_WORD_RE):
+    return c - word.match(t[:c][::-1]).end()
+
+_MOTIONS = {
+    "left": lambda t, c, start, end: max(c - 1, 0),
+    "right": lambda t, c, start, end: min(c + 1, len(t)),
+    "home": lambda t, c, start, end: start,
+    "end": lambda t, c, start, end: end,
+    "a-b": lambda t, c, start, end: _word_start(t, c),
+    "a-f": lambda t, c, start, end: _WORD_RE.match(t, c).end(),
+}
+_KILLS = {
+    "c-k": lambda t, c, start, end: (c, max(end, c + 1)),
+    "c-u": lambda t, c, start, end: (start, c),
+    "c-w": lambda t, c, start, end: (_word_start(t, c, _BIGWORD_RE), c),
+    "a-backspace": lambda t, c, start, end: (_word_start(t, c), c),
+}
+
+_SKIP_DIRS = {"node_modules", "__pycache__", "build", "dist", "target", "venv"}
+_PATH_MENU_SIZE = 8
+
+def _project_paths(limit=50_000):
+    """Files and their parent directories (with a trailing /) under PROJECT_DIR, shallowest first"""
+    files = None
+    with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+        out = subprocess.run(["git", "ls-files", "-co", "--exclude-standard", "-z"],
+                             cwd=PROJECT_DIR, capture_output=True, timeout=10)
+        if out.returncode == 0:
+            files = out.stdout.decode("utf-8", "replace").split("\0", limit)
+    if files is None:
+        files = []
+        for root, dirs, names in os.walk(PROJECT_DIR):
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in _SKIP_DIRS)
+            rel = os.path.relpath(root, PROJECT_DIR).replace(os.sep, "/")
+            files += [n if rel == "." else f"{rel}/{n}" for n in sorted(names)]
+            if len(files) >= limit:
+                break
+    files = [f for f in files[:limit] if f and '"' not in f]
+    dirs = {d + "/" for f in files for d in itertools.accumulate(f.split("/")[:-1], lambda a, b: f"{a}/{b}")}
+    return sorted([*dirs, *files], key=lambda p: (p.rstrip("/").count("/"), p))
+
+def _fuzzy_score(q, p, base):
+    """Score lowercase query q against lowercase path p, which contains q as a subsequence and whose basename
+    starts at base; matching from the end favors the basename"""
+    score, nxt = 0, len(p)
+    for ch in reversed(q):
+        i = p.rfind(ch, 0, nxt)
+        score += 16 + (12 if i == 0 or p[i - 1] in "/_-. " else 0) + (8 if i >= base else 0)
+        if nxt < len(p):
+            score += 20 if nxt == i + 1 else -min(nxt - i - 1, 10)
+        nxt = i
+    return score
+
+# (lowercase path, path, basename start)
+_paths, _path_scan, _last_match = [], None, ("", None, [])
+
+def _scan_paths():
+    global _paths
+    _paths = [(low := p.lower(), p, low.rstrip("/").rfind("/") + 1) for p in _project_paths()]
+
+def _refresh_paths():
+    global _path_scan
+    if not (_path_scan and _path_scan.is_alive()):
+        _path_scan = _Background(_scan_paths)
+
+def _top_paths(query, n=_PATH_MENU_SIZE, ranked=1000):
+    global _last_match
+    paths = _paths
+    if not (q := query.lower()):
+        return [e[1] for e in paths[:n]]
+    prev, source, matches = _last_match
+    pattern = re.compile("".join(f"[^{c}]*{c}" for c in map(re.escape, q)))
+    matches = [e for e in (matches if source is paths and q.startswith(prev) else paths) if pattern.match(e[0])]
+    _last_match = (q, paths, matches)
+    base = q[q.rfind("/") + 1:]
+    anchored = (e for e in matches if e[0].startswith(base, e[2]))
+    candidates = {e[1]: e for tier in (matches, anchored) for e in itertools.islice(tier, ranked)}.values()
+    return [e[1] for e in heapq.nsmallest(n, candidates, key=lambda e: (-_fuzzy_score(q, e[0], e[2]), len(e[0])))]
+
+_SLASH_RE = re.compile(r"/\w*")
+# @path or @"path with spaces"; group 1 is the quoted path, group 2 its closing quote, group 3 the bare path
+_AT_RE = re.compile(r'(?<!\S)@(?:"([^"\n]*)("?)|([^\s"]*))')
+
+def _resolve_at_path(token, quoted=False):
+    for path in dict.fromkeys((token, token if quoted else token.rstrip(".,;:!?)]}'"))):
+        if path and os.path.exists(full := os.path.join(PROJECT_DIR, os.path.expanduser(path))):
+            return path, full
+    return None
+
+def _at_token(t, c):
+    i, start = c, max(t.rfind("\n", 0, c) + 1, c - 1024)
+    while (i := t.rfind("@", start, i)) >= 0:
+        if (m := _AT_RE.match(t, i)) and c <= m.end():
+            return m
+    return None
+
+@lru_cache(maxsize=1)
+def _prompt_rows(text, width):
+    """Return the wrapped prompt rows and the source offset of each"""
+    rows, starts, offset, indent = [], [], 0, _Editor.prompt_width
+    for line in text.split("\n"):
+        line_rows, line_starts = _wrap_text(line, indent, width)
+        rows += line_rows
+        starts += [offset + start for start in line_starts]
+        offset += len(line) + 1
+    return [USER_PROMPT + rows[0], *(" " * indent + row for row in rows[1:])], starts
+
+class _Editor:
+    history, killed, stash = [], "", ""
+    prompt_width = _text_width(USER_PROMPT)
+
+    def __init__(self, text="", recall=lambda: False):
+        self.text, self.cursor, self.undo, self.prev, self.recall = text, len(text), deque(maxlen=200), None, recall
+        self.hist_i, self.draft = len(_Editor.history), ""
+        self.menu_for, self.scanned = None, False
+
+    def _set(self, text, cursor=None, merge=False):
+        if text != self.text and not merge:
+            self.undo.append((self.text, self.cursor))
+        self.text, self.cursor = text, len(text) if cursor is None else cursor
+
+    def _update_menu(self):
+        """Set self.menu to (label, text, cursor) entries; accepting one sets the text and cursor"""
+        t, c = self.text, self.cursor
+        query = end = None
+        if not (slash := _SLASH_RE.fullmatch(t)) and (m := _at_token(t, c)):
+            group = 3 if m[3] is not None else 1
+            complete = group == 3 or bool(m[2])
+            query, end = t[m.start(group):min(m.end(group), c)], m.end() if complete else c
+        input_key, path_index = (t, query, end), _paths
+        if (cached := self.menu_for) and cached[0] == input_key:
+            if self.menu_i == -1 or cached[1] is path_index:
+                return
+        resolved = query is not None and _resolve_at_path(m[group] if complete else query, quoted=group == 1)
+        exact = resolved[0] if resolved else None
+        self.menu_for = (input_key, path_index, exact)
+        if cached == self.menu_for:
+            return
+        self.menu_i, self.menu = 0, []
+        if slash:
+            self.menu = [(f"{name:<10} {SLASH_COMMANDS[name][0]}", name, len(name))
+                         for name in SLASH_COMMANDS if name.startswith(t) and name != t]
+        elif query is not None:
+            if not self.scanned:
+                _refresh_paths()
+                self.scanned = True
+            head, tail = t[:m.start()], t[end:].lstrip(" ")
+            paths = _top_paths(query)
+            if exact is not None:
+                paths = list(dict.fromkeys([exact, *paths]))[:_PATH_MENU_SIZE]
+            for path in paths:
+                if path == exact and complete:
+                    token = t[m.start():end] + " "
+                else:
+                    token = f'@"{path}" ' if re.search(r"\s", path) else f"@{path} "
+                self.menu.append((path, head + token + tail, len(head) + len(token)))
+
+    @classmethod
+    def unstash(cls):
+        text, cls.stash = cls.stash, ""
+        return text
+
+    def remember(self):
+        if _Editor.history[-1:] != [self.text]:
+            _Editor.history.append(self.text)
+
+    def _insert(self, s, merge=False):
+        t, c = self.text, self.cursor
+        self._set(t[:c] + s + t[c:], c + len(s), merge)
+
+    def _browse_history(self, step):
+        i = self.hist_i + step
+        history = _Editor.history
+        if 0 <= i <= len(history):
+            if self.hist_i == len(history):
+                self.draft = self.text
+            self.hist_i = i
+            self.text = history[i] if i < len(history) else self.draft
+            self.cursor = len(self.text)
+
+    def feed(self, key):
+        """Apply one key; return "submit", "queue", "interrupt", "eof" or "edit" when the caller must act"""
+        name, data = key
+        prev, self.prev = self.prev, name
+        if name in ("enter", "tab", "up", "down", "escape"):
+            self._update_menu()
+        t, c = self.text, self.cursor
+        start, end = _line_bounds(t, c)
+        if name in ("text", "paste"):
+            self._insert(clean_input(data.replace("\r\n", "\n").replace("\r", "\n")), merge=name == prev == "text")
+        elif name == "newline":
+            self._insert("\n")
+        elif name in ("enter", "tab") and self.menu:
+            self._set(*self.menu[self.menu_i][1:])
+            if name == "tab" or not _SLASH_RE.fullmatch(t):
+                return None
+        if name in ("enter", "tab") and self.text.strip():
+            return "submit" if name == "enter" else "queue"
+        if name == "c-c":
+            return "interrupt"
+        if name == "c-d" and not t:
+            return "eof"
+        if name == "c-g":
+            return "edit"
+        if name in ("c-d", "delete") and c < len(t):
+            self._set(t[:c] + t[c + 1:], c, merge=name == prev)
+        elif name == "backspace" and c:
+            self._set(t[:c - 1] + t[c:], c - 1, merge=name == prev)
+        elif name in _MOTIONS:
+            self.cursor = _MOTIONS[name](t, c, start, end)
+        elif name in _KILLS:
+            i, j = _KILLS[name](t, c, start, end)
+            if killed := t[i:j]:
+                _Editor.killed = killed
+                self._set(t[:i] + t[j:], i)
+        elif name == "c-y":
+            self._insert(_Editor.killed)
+        elif name == "c-s":
+            text, _Editor.stash = _Editor.stash, t
+            self._set(text)
+        elif name == "undo" and self.undo:
+            self.text, self.cursor = self.undo.pop()
+        elif name == "escape":
+            self.menu, self.menu_i = [], -1
+        elif name in ("up", "down") and self.menu:
+            self.menu_i = (self.menu_i + (-1 if name == "up" else 1)) % len(self.menu)
+        elif name == "up":
+            if start:
+                self.cursor = min(_line_bounds(t, start - 1)[0] + c - start, start - 1)
+            elif not self.recall():
+                self._browse_history(-1)
+        elif name == "down":
+            if end < len(t):
+                self.cursor = min(end + 1 + c - start, _line_bounds(t, end + 1)[1])
+            else:
+                self._browse_history(1)
+        return None
+
+    def layout(self):
+        """Return wrapped prompt rows and the cursor position"""
+        width, indent = _term_width(), self.prompt_width
+        rows, starts = _prompt_rows(self.text, width)
+        self._update_menu()
+        crow = bisect.bisect_right(starts, self.cursor) - 1
+        ccol = indent + _text_width(self.text[starts[crow]:self.cursor])
+        if ccol >= width:
+            crow, ccol = crow + 1, indent
+            if crow == len(starts) or "\n" in self.text[self.cursor:starts[crow]]:
+                rows = rows[:crow] + [" " * indent] + rows[crow:]
+        rows = rows + [" " * indent + (_paint(entry, "7") if i == self.menu_i else _dim(entry))
+                       for i, entry in enumerate(f" {_clip(label, width - indent - 2)} " for label, *_ in self.menu)]
+        return rows, crow, ccol
+
+def _sent_message(text):
+    # Fill the row before writing it: erasing after a full-width row would clear its last character.
+    return "\n".join(_paint("\033[K" * _COLOR + row, _BAND) for row in _prompt_rows(text, _term_width())[0])
+
+class _Region:
+    """The rows at the bottom of the screen that are redrawn in place; each row must fit the terminal width"""
+
+    cursor_row = 0
+
+    def erase(self):
+        up, self.cursor_row = self.cursor_row, 0
+        return "\r" + (f"\033[{up}A" if up else "") + "\033[J"
+
+    def draw(self, rows, crow=None, ccol=None, output=""):
+        """Draw output lines, then rows with the cursor at (crow, ccol) or after the text of the last row"""
+        limit, after = max(_term_size().lines - 1, 1), crow is None
+        if crow is None:
+            crow = len(rows) - 1
+        if len(rows) > limit:
+            first = min(max(crow - limit // 2, 0), len(rows) - limit)
+            rows, crow = rows[first:first + limit], crow - first
+        out = "\033[?25l" + self.erase() + output + "\033[?7l" + "\n".join(rows)
+        if not after:
+            back = len(rows) - 1 - crow
+            out += (f"\033[{back}A" if back else "") + "\r" + (f"\033[{ccol}C" if ccol else "")
+        self.cursor_row = crow
+        return out + "\033[?7h\033[?25h"
+
+def _run_editor(editor):
+    """Replace the text with what $EDITOR saves; return why it could not, if it failed"""
+    import tempfile
+    name = None
+    try:
+        fd, name = tempfile.mkstemp(prefix="eva-", suffix=".md", dir=_eva_dir())
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(editor.text)
+        with _TERM.cooked():
+            if subprocess.call(_editor_command(name)) == 0:
+                editor._set(Path(name).read_text(encoding="utf-8").removesuffix("\n"))
+    except (OSError, ValueError) as e:
+        return f"external editor failed, draft unchanged: {e}"
+    finally:
+        if name:
+            Path(name).unlink(missing_ok=True)
+    return None
+
+EXIT_CONFIRM_WINDOW = 2.0
+EXIT_CONFIRM_HINT = "press Ctrl-C again to exit"
+
+def read_input(default):
+    if not _TERM.usable:
+        _ensure_context()
+        print(_prompt_status())
+        return default + _read_cooked_input(USER_PROMPT + default)
+    editor, region = _Editor(default), _Region()
+    exit_until = 0.0
+    with _TERM as term:
+        while True:
+            if _finished_jobs():
+                term.write(region.erase() + _job_notices())
+                raise JobsFinished(editor.text)
+            if state.startup and state.startup.done:
+                term.write(region.erase())
+                _ensure_context()
+            remaining = max(0.0, exit_until - time.monotonic())
+            rows, crow, ccol = editor.layout()
+            if remaining:
+                rows[0] += _dim(_clip(EXIT_CONFIRM_HINT, _term_width() - ccol))
+            term.write(region.draw([_prompt_status(), *rows], 1 + crow, ccol, _job_notices()))
+            for key in term.read(remaining or None):
+                if key[0] != "c-c":
+                    exit_until = 0.0
+                elif not IS_WINDOWS and (now := time.monotonic()) >= exit_until:
+                    editor, exit_until = _Editor(), now + EXIT_CONFIRM_WINDOW
+                    continue
+                action = editor.feed(key)
+                if action == "edit":
+                    term.write(region.erase())
+                    if error := _run_editor(editor):
+                        _notice(error, file=term.out)
+                elif action == "submit":
+                    editor.remember()
+                    term.write(region.erase() + _sent_message(editor.text) + "\n")
+                    return editor.text
+                elif action in ("interrupt", "eof"):
+                    term.write(region.draw([_prompt_status(), *_prompt_rows(editor.text, _term_width())[0]]))
+                    raise KeyboardInterrupt if action == "interrupt" else EOFError
+
+class Busy:
+    """While the agent works: keep a status line and an input box at the bottom. Enter steers: the request
+    is sent once the running tool calls finish. Tab queues: the request is sent after the agent finishes.
+    Stands in for sys.stdout and sys.stderr while running."""
+
+    def __init__(self, queued, draft):
+        self.queued, self.steering, self.tail, self.partial, self.held, self.reply_preview, self.output = queued, [], [], "", None, "", ""
+        self.header = None
+        self.editor, self.started, self.lock, self.thread = _Editor(draft, self._recall), time.monotonic(), threading.RLock(), None
+        self.stopping, self.region = threading.Event(), _Region()
+
+    def __getattr__(self, name):
+        return getattr(sys.__stdout__, name)
+
+    def flush(self):
+        pass
+
+    def start(self):
+        if self.thread:
+            return
+        _TERM.__enter__()
+        self.stopping.clear()
+        self.sigint = signal.signal(signal.SIGINT, self._on_sigint)
+        self.out, self.err = sys.stdout, sys.stderr
+        sys.stdout = sys.stderr = self
+        self.thread = threading.Thread(target=self._read_keys, daemon=True)
+        self.thread.start()
+
+    def _on_sigint(self, *_):
+        # The Ctrl-C key is turned into SIGINT by the reader thread; once stop() begins it must not interrupt the cleanup
+        if not self.stopping.is_set():
+            raise KeyboardInterrupt
+
+    def stop(self):
+        self.stopping.set()
+        if not self.thread:
+            return
+        _TERM.wakeup()
+        self.thread.join()
+        self.thread, sys.stdout, sys.stderr = None, self.out, self.err
+        signal.signal(signal.SIGINT, self.sigint)
+        self._write_frame(self.region.erase() + self._take_output() + _job_notices() + self.partial)
+        self.partial = self.reply_preview = ""
+        _TERM.__exit__()
+
+    @contextlib.contextmanager
+    def paused(self):
+        self.stop()
+        try:
+            yield
+        finally:
+            self.start()
+
+    def write(self, text):
+        with self.lock:
+            if self.held is not None:
+                self.held.append(text)
+            else:
+                head, newline, self.partial = (self.partial + text).rpartition("\n")
+                self.output += head + newline
+        return len(text)
+
+    def write_reply(self, text, preview):
+        with self.lock:
+            self.reply_preview = preview
+            self.write(text)
+
+    def _status(self):
+        frame = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"[int(time.monotonic() * 10) % 10]
+        line, width = _last_frame(self.partial).rstrip(), _term_width()
+        rows = _wrap_styled(self.reply_preview, width)
+        if _ANSI_RE.sub("", line).strip():
+            rows.extend(_wrap_text(line, 0, width)[0])
+        if self.header:
+            rows.extend(self.header().split("\n"))
+        rows.extend(map(_tool_output_row, self.tail[-2:]))
+        for label, pending in (("steering", self.steering), ("queued", self.queued)):
+            if pending:
+                first, newline, _ = pending[0].partition("\n")
+                count = f" ({len(pending)})" if len(pending) > 1 else ""
+                rows.append(_dim(_clip(f"  {label}{count}: {first}{' …' if newline or count else ''}", width)))
+        received = f" · ↓ {_tokens(n)} tokens" if (n := state.turn_output_tokens + state.stream_chars // 4) else ""
+        text = _clip(f"working {_duration(time.monotonic() - self.started)}{received}", width - 2)
+        for detail in filter(None, ((jobs := _jobs_label()) and _paint(jobs, "33"), _speed(), f"ctx {_context_used():.0%}",
+                                    (self.steering or self.queued) and "↑ edit")):
+            if _text_width(text + detail) + 3 <= width - 2:
+                text += f" · {detail}"
+        label, space, rest = text.partition(" ")
+        return rows + ["", _paint(f"{frame} {label}", _EVA_COLOR) + _dim(space + rest)]
+
+    def _take_output(self):
+        output, self.output = self.output, ""
+        return output
+
+    def _write_frame(self, frame):
+        # Synchronized output (DEC mode 2026).
+        self.out.write("\033[?2026h" + frame + "\033[?2026l")
+        self.out.flush()
+
+    def _draw(self):
+        status = self._status()
+        rows, crow, ccol = self.editor.layout()
+        output = self._take_output() + _job_notices()
+        self._write_frame(self.region.draw(status + rows, len(status) + crow, ccol, output))
+
+    def _recall(self):
+        if not (self.steering or self.queued):
+            return False
+        self.editor._set(_merge_queue([*self.steering, *self.queued], self.editor.text))
+        self.steering.clear()
+        self.queued.clear()
+        return True
+
+    def take_steering(self):
+        with self.lock:
+            pending, self.steering = self.steering, []
+        return pending
+
+    def _view(self, show):
+        try:
+            with _TERM.cooked():
+                show()
+        except OSError as e:
+            return f"cannot open the editor: {e}"
+        return None
+
+    def _run_external(self, run):
+        with self.lock:
+            self.held = []
+            self._write_frame(self.region.erase() + self._take_output())
+        try:
+            error = run()
+        finally:
+            with self.lock:
+                held, self.held = self.held, None
+                self.write("".join(held))
+        if error:
+            _notice(error)
+
+    def _read_keys(self):
+        while not self.stopping.is_set():
+            with self.lock:
+                self._draw()
+            try:
+                keys = _TERM.read(0.1)
+            except EOFError:
+                self.stopping.wait(0.1)
+                continue
+            for key in keys:
+                external = None
+                with self.lock:
+                    if (action := self.editor.feed(key)) in ("submit", "queue"):
+                        self.editor.remember()
+                        text = self.editor.text
+                        self.editor = _Editor(_Editor.unstash(), self._recall)
+                        if view := _BUSY_VIEWS.get(text.strip()):
+                            external = partial(self._view, view)
+                        else:
+                            steer = action == "submit" and not _parse_command(text.strip())
+                            (self.steering if steer else self.queued).append(text)
+                    elif action == "edit":
+                        external = partial(_run_editor, self.editor)
+                    elif action == "interrupt" and IS_WINDOWS:
+                        signal.raise_signal(signal.SIGINT)
+                    elif action == "interrupt":
+                        # Unlike raise_signal here, this also interrupts a blocking call in the main thread
+                        signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+                if external:
+                    self._run_external(external)
+
+
+def _kill_process_tree(proc):
+    if IS_WINDOWS:
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)], capture_output=True, timeout=5)
+    else:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGKILL)
+
+_JOBS = []
+_JOBS_LOCK = threading.RLock()
+_JOBS_ENDED = threading.Condition(_JOBS_LOCK)
+_cooked_prompt = None
+
+def _job_notices():
+    with _JOBS_LOCK:
+        output = io.StringIO()
+        for job in _JOBS:
+            if job.ended is not None and not job.announced:
+                _notice(f"background command {job.proc.pid} {job.status}", "32" if job.code == 0 else "31", file=output)
+                job.announced = True
+        return output.getvalue()
+
+def _read_cooked_input(prompt):
+    global _cooked_prompt
+    with _JOBS_LOCK:
+        _stream_write(_job_notices() + prompt)
+        _cooked_prompt = prompt
+    try:
+        return input()
+    finally:
+        with _JOBS_LOCK:
+            _cooked_prompt = None
+
+def _wait_job(job):
+    code = job.proc.wait()
+    if not IS_WINDOWS:
+        # The group can still own live children after its leader exits.
+        with contextlib.suppress(ProcessLookupError):
+            while True:
+                with contextlib.suppress(PermissionError):
+                    os.killpg(job.proc.pid, 0)
+                time.sleep(0.1)
+    with _JOBS_LOCK:
+        job.code, job.status = code, f"was killed by signal {-code}" if code < 0 else f"exited with code {code}"
+        job.ended = time.monotonic()
+        _JOBS_ENDED.notify_all()
+        if _cooked_prompt is not None:
+            _stream_write("\n" + _job_notices() + _cooked_prompt)
+
+def _start_job(proc, command, log):
+    job = SimpleNamespace(proc=proc, command=command, log=log, started=time.monotonic(), ended=None,
+                          announced=False, reported=False)
+    with _JOBS_LOCK:
+        _Background(partial(_wait_job, job))
+        _JOBS.append(job)
+
+def _finished_jobs():
+    with _JOBS_LOCK:
+        return any(job.ended is not None and not job.reported for job in _JOBS)
+
+def _await_jobs():
+    """Block until a background command ends; False if none is running"""
+    with _JOBS_LOCK:
+        waiting = not _finished_jobs()
+        if waiting and not _running_jobs():
+            return False
+    if waiting:
+        _notice("waiting for background commands to finish", "2")
+    with _JOBS_ENDED:
+        _JOBS_ENDED.wait_for(_finished_jobs)
+    return True
+
+def _running_jobs():
+    with _JOBS_LOCK:
+        return sum(job.ended is None for job in _JOBS)
+
+def _jobs_label():
+    return f"{n} job{'s' * (n > 1)}" if (n := _running_jobs()) else ""
+
+def _report_jobs():
+    with _JOBS_LOCK:
+        output = _job_notices()
+        for job in _JOBS:
+            if job.ended is None or job.reported:
+                continue
+            job.reported = True
+            command = _clip(job.command.partition("\n")[0], 100)
+            messages.append(_user_message(
+                f"[Background command (PID {job.proc.pid}) {job.status} after {_duration(job.ended - job.started)}: "
+                f"{command}\nCombined stdout and stderr: {job.log}]"))
+    if output:
+        _stream_write(output)
+
+@atexit.register
+def _kill_jobs():
+    for job in _JOBS:
+        if job.ended is None:
+            _kill_process_tree(job.proc)
+
+def _stop_timed_out(proc, wait):
+    if not IS_WINDOWS:
+        with contextlib.suppress(OSError):
+            os.killpg(proc.pid, signal.SIGINT)
+        wait(2)
+    # The shell may have exited on SIGINT while its children are still running.
+    _kill_process_tree(proc)
+    wait(5)
+
+def _confirm():
+    with state.busy.paused() if state.busy else contextlib.nullcontext():
+        try:
+            print(f"  {_paint('?', '1;33')} allow this? {_dim('[Y/n]')} ", end="", file=sys.stderr, flush=True)
+            return input().strip().lower() in ("", "y", "yes")
+        except EOFError:
+            return False
+
+class ToolResult:
+    def __init__(self, text, ok=True, code=None):
+        self.text, self.ok, self.code = text, ok, code
+
+    def __str__(self):
+        return self.text if self.code is None else f"Exit code: {self.code}\n{self.text}".strip()
+
+class _OutputCapture:
+    def __init__(self):
+        self.budget = _output_budget()
+        self.head, self.tail, self.length = "", "", 0
+
+    def write(self, text):
+        self.head += text[:self.budget - len(self.head)]
+        keep = self.budget - self.budget // 3
+        self.tail = (self.tail + text[-keep:])[-keep:]
+        self.length += len(text)
+
+    @property
+    def truncated(self):
+        return self.length > self.budget
+
+    def text(self, path=None):
+        if not self.truncated:
+            if path is None:
+                return self.head
+            return "\n".join(filter(None, (self.head.removesuffix("\n"), f"[command output log: {path}]")))
+        head = self.head[:self.budget // 3]
+        excerpt = f"{head}\n…({self.length - len(head) - len(self.tail):,} characters omitted)…\n{self.tail}"
+        if path is None:
+            return excerpt
+        file = "'" + path.replace("'", "''") + "'" if POWERSHELL else shlex.quote(path)
+        return (f"{excerpt}\n[full output saved in {path}; "
+                f"search it with `{SEARCH_HINT.replace('FILE', file)}` or read lines with `{READ_RANGE_HINT.replace('FILE', file)}`]")
+
+def _log_file(suffix=".log"):
+    import tempfile
+    return tempfile.NamedTemporaryFile("w+b", prefix="eva-", suffix=suffix, dir=_eva_dir(TOOL_OUTPUT_DIR), delete=False)
+
+def _spawn(command, stdout, **options):
+    return subprocess.Popen([*SHELL_ARGV, command], stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.STDOUT,
+                            cwd=PROJECT_DIR, start_new_session=not IS_WINDOWS, **options)
+
+def _fit_tool_output(text):
+    if len(text) <= _output_budget():
+        return text
+    (capture := _OutputCapture()).write(text)
+    with _log_file(".txt") as file:
+        file.write(text.encode("utf-8", "replace"))
+    return capture.text(file.name)
+
+class _CommandOutput:
+    def __init__(self):
+        self.capture = _OutputCapture()
+        self.decoder = io.IncrementalNewlineDecoder(codecs.getincrementaldecoder(_OUTPUT_ENCODING)("replace"), translate=True)
+        self.pending = bytearray()
+        self.log = None
+
+    def write(self, chunk):
+        self.capture.write(self.decoder.decode(chunk, final=not chunk))
+        if self.log is None:
+            if not self.capture.truncated and len(self.pending) + len(chunk) <= 4 * self.capture.budget + 16:
+                self.pending.extend(chunk)
+                return
+            self.log = _log_file()
+            self.log.write(self.pending)
+            self.pending.clear()
+        self.log.write(chunk)
+
+    def text(self):
+        return self.capture.text(self.log and self.log.name)
+
+def _pending_pipe_bytes(fd):
+    if not IS_WINDOWS:
+        return int.from_bytes(fcntl.ioctl(fd, termios.FIONREAD, bytes(4)), sys.byteorder)
+    count = wintypes.DWORD()
+    handle = ctypes.c_void_p(msvcrt.get_osfhandle(fd))
+    if ctypes.windll.kernel32.PeekNamedPipe(handle, None, 0, None, ctypes.byref(count), None):
+        return count.value
+    error = ctypes.WinError()
+    if error.winerror not in (109, 232, 233):  # Broken pipe, no data, or pipe not connected
+        raise error
+    return None
+
+def _read_command_pipe(fd, timeout, poll):
+    if IS_WINDOWS:
+        size = _pending_pipe_bytes(fd)
+        if size is None:
+            return b""
+        return os.read(fd, min(64 * 1024, size)) if size else None
+    return os.read(fd, 64 * 1024) if poll.poll(timeout * 1000) else None
+
+_DETACHED_FLAGS = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP if IS_WINDOWS else 0
+
+def run_command(command: str, timeout=None, background: bool = False):
+    if timeout is not None and not 0 < timeout <= threading.TIMEOUT_MAX:
+        raise ValueError(f"timeout must be positive and at most {threading.TIMEOUT_MAX:g} seconds")
+    if background and timeout is not None:
+        raise ValueError("timeout applies to foreground commands; omit it when background=true")
+    if background:
+        with _log_file() as log:
+            proc = _spawn(command, log, creationflags=_DETACHED_FLAGS)
+        _start_job(proc, command, log.name)
+        return ToolResult(f"Started background command (PID {proc.pid}). Combined stdout and stderr: {log.name}")
+    timeout = timeout or 300
+    live = _can_repaint_stdout()
+    shown, region = [], _Region()
+
+    def draw(lines):
+        nonlocal shown
+        if lines == shown:
+            return
+        if state.busy:
+            state.busy.tail = lines
+        else:
+            _stream_write(region.draw([*map(_tool_output_row, lines), ""]))
+        shown = lines
+
+    captured, started = _CommandOutput(), time.monotonic()
+    recent, received, previewed, next_preview = b"", 0, 0, started + 0.1
+
+    def wait(seconds):
+        nonlocal recent, received, previewed, next_preview
+        deadline = time.monotonic() + seconds
+        while not pipe.closed and waiter.is_alive() and (left := deadline - time.monotonic()) > 0:
+            chunk = _read_command_pipe(fd, min(left, 0.1), poll)
+            if chunk:
+                captured.write(chunk)
+                if live:
+                    recent = (recent + chunk[-8192:])[-8192:]
+                    received += len(chunk)
+            elif chunk == b"":
+                pipe.close()
+            elif IS_WINDOWS:
+                waiter.join(min(left, 0.01))
+            if live and received != previewed and (now := time.monotonic()) >= next_preview:
+                text = recent.decode(_OUTPUT_ENCODING, "replace")
+                lines = [line.rstrip() for line in map(_last_frame, text.split("\n")) if line.strip()]
+                if received > len(recent) or len(lines) > 5:
+                    lines = ["… earlier output omitted", *lines[-5:]]
+                draw(lines)
+                previewed, next_preview = received, now + 0.1
+        if pipe.closed:
+            waiter.join(max(0, deadline - time.monotonic()))
+        if waiter.is_alive():
+            return False
+        waiter.result()
+        return True
+
+    proc = _spawn(command, subprocess.PIPE)
+    with proc.stdout as pipe:
+        try:
+            fd, waiter = pipe.fileno(), _Background(proc.wait)
+            poll = None if IS_WINDOWS else select.poll()
+            if poll is not None:
+                poll.register(fd, select.POLLIN)
+            if timed_out := not wait(timeout):
+                _stop_timed_out(proc, wait)
+            if not pipe.closed:
+                # Drain the bytes already queued. Descendants can keep the pipe open or keep writing.
+                remaining = _pending_pipe_bytes(fd) or 0
+                while remaining and (chunk := os.read(fd, min(remaining, 64 * 1024))):
+                    captured.write(chunk)
+                    remaining -= len(chunk)
+            captured.write(b"")
+            output = captured.text()
+        except BaseException:
+            _kill_process_tree(proc)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(0.25)
+            if captured.log is not None:
+                _notice(f"command output log: {captured.log.name}")
+            raise
+        finally:
+            if captured.log is not None:
+                captured.log.close()
+            draw([])
+    if timed_out:
+        notice = (f"Timed out after {timeout}s. Timeout cleanup targets {_TIMEOUT_SCOPE}. "
+                  "Retry with a larger timeout, or use a separate background=true call and check its log.")
+        return ToolResult(f"{notice}\n{output}" if output else notice, ok=False)
+    if (elapsed := time.monotonic() - started) >= 30:
+        output += f"\n[took {_duration(elapsed)}]"
+    return ToolResult(output, ok=proc.returncode == 0, code=proc.returncode)
+
+def _numbered(lines, start, end):
+    return "\n".join(f"{i + 1:6}\t{lines[i]}" for i in range(max(start, 0), min(end, len(lines))))
+
+_TYPOGRAPHIC = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-", "\u2014": "-", "\u00a0": " "})
+_LINE_NUMBER_RE = re.compile(r"^\s*\d+\t")
+
+def _strip_line_numbers(text):
+    lines = text.split("\n")
+    return ("\n".join(_LINE_NUMBER_RE.sub("", line, count=1) for line in lines)
+            if all(_LINE_NUMBER_RE.match(line) for line in lines if line.strip()) else text)
+
+def _loose_find(lines, old_lines):
+    n = len(old_lines)
+    for strip, reindent in ((str.rstrip, False), (str.strip, True)):
+        want, have = ([strip(line.translate(_TYPOGRAPHIC)) for line in group] for group in (old_lines, lines))
+        hits = []
+        for i in range(len(have) - n + 1):
+            if have[i] == want[0] and have[i:i + n] == want and (not hits or i >= hits[-1] + n):
+                hits.append(i)
+        if hits:
+            return hits, reindent
+    return [], False
+
+def _reindent(new_lines, old_lines, file_lines):
+    indents = [(o[:len(o) - len(o.lstrip())], f[:len(f) - len(f.lstrip())]) for o, f in zip(old_lines, file_lines) if o.strip()]
+    lines = []
+    for i, line in enumerate(new_lines):
+        old_ws, file_ws = indents[min(i, len(indents) - 1)]
+        lines.append(file_ws + line[len(old_ws):] if line.strip() and line.startswith(old_ws) else line)
+    return lines
+
+def _not_found(path, lines, old_lines):
+    import difflib
+    parts = [f"old_string was not found in {path}."]
+    k, anchor = next(((k, line.strip()) for k, line in enumerate(old_lines) if line.strip()), (0, ""))
+    stripped = [line.strip() for line in lines]
+    if anchor and (match := difflib.get_close_matches(anchor, stripped, 1, 0.6)):
+        start = stripped.index(match[0]) - k
+        parts.append(f"The closest text is at lines {max(start, 0) + 1}-{min(start + len(old_lines), len(lines))}:\n"
+                     + _numbered(lines, start - 2, start + len(old_lines) + 2))
+    return "\n".join(parts + ["Read the file again and copy old_string exactly from its current content."])
+
+def _locate(path, text, old, new):
+    if not old:
+        raise ValueError("old_string is empty; use write to create or overwrite a file")
+    if old == new:
+        raise ValueError("old_string and new_string are identical; nothing to change")
+    note = None
+    if (start := text.find(old)) < 0 and (stripped := _strip_line_numbers(old)) != old:
+        old, new, note = stripped, _strip_line_numbers(new), "after removing line-number prefixes"
+        start = text.find(old)
+    duplicate = f"old_string matches more than once in {path}; include enough surrounding text to make it unique"
+    if start >= 0:
+        if text.find(old, start + 1) >= 0:
+            raise ValueError(duplicate)
+        return start, start + len(old), new, note
+    lines, old_lines = text.split("\n"), old.strip("\n").split("\n")
+    hits, reindent = _loose_find(lines, old_lines) if old.strip() else ([], False)
+    if not hits:
+        raise ValueError(_not_found(path, lines, old_lines))
+    if len(hits) > 1:
+        raise ValueError(duplicate)
+    i, n = hits[0], len(old_lines)
+    start = sum(len(line) + 1 for line in lines[:i])
+    end = start + sum(len(line) + 1 for line in lines[i:i + n]) - 1
+    new_lines = new.strip("\n").split("\n") if new.strip("\n") else []
+    if not new_lines:
+        end = min(end + 1, len(text))
+    elif reindent:
+        new_lines = _reindent(new_lines, old_lines, lines[i:i + n])
+    note = "after ignoring " + ("indentation, " if reindent else "") + "whitespace and quote differences"
+    return start, end, "\n".join(new_lines), note
+
+def _edit_batch(path, text, edits):
+    spans, notes = [], []
+    for index, edit in enumerate(edits, 1):
+        try:
+            start, end, new, note = _locate(path, text, edit["old_string"].replace("\r\n", "\n"),
+                                            edit["new_string"].replace("\r\n", "\n"))
+        except ValueError as e:
+            raise ValueError(f"Edit {index}: {e}") from None
+        spans.append((start, end, index, new))
+        if note:
+            notes.append(f"edit {index} matched {note}")
+
+    parts, ranges = [], []
+    cursor, line, previous = 0, 0, None
+    for start, end, index, new in sorted(spans):
+        if start < cursor:
+            raise ValueError(f"Edits {previous} and {index} overlap in {path}; use disjoint matches from the original file")
+        unchanged = text[cursor:start]
+        parts.extend((unchanged, new))
+        line += unchanged.count("\n")
+        newlines = new.count("\n")
+        snippet_start, snippet_end = max(0, line - 2), line + min(newlines, 39) + 3
+        if ranges and snippet_start <= ranges[-1][1]:
+            ranges[-1] = ranges[-1][0], max(ranges[-1][1], snippet_end)
+        else:
+            ranges.append((snippet_start, snippet_end))
+        line += newlines
+        cursor, previous = end, index
+    parts.append(text[cursor:])
+    updated = "".join(parts)
+    lines = updated.split("\n", ranges[-1][1])
+    snippets = "\n…\n".join(_numbered(lines, start, end) for start, end in ranges)
+    return updated, f"Edited {path} ({'; '.join([f'{len(spans)} replacements', *notes])}):\n{snippets}"
+
+def edit_file(file_path, edits):
+    full = Path(file_path).expanduser()
+    if not full.is_file():
+        raise ValueError(f"{file_path} does not exist; use write to create it")
+    raw = full.read_bytes()
+    updated, result = _edit_batch(file_path, raw.decode("utf-8").replace("\r\n", "\n"), edits)
+    if b"\r\n" in raw:
+        updated = updated.replace("\n", "\r\n")
+    full.write_bytes(updated.encode("utf-8"))
+    return result
+
+def _save(path, text, newline=None):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline=newline) as f:
+        f.write(text)
+    _ignore_eva_dir()
+
+def _ignore_eva_dir():
+    with contextlib.suppress(OSError), open(os.path.join(PROJECT_EVA_DIR, ".gitignore"), "x") as f:
+        f.write("*\n")
+
+def _eva_dir(path=PROJECT_EVA_DIR):
+    os.makedirs(path, exist_ok=True)
+    _ignore_eva_dir()
+    return path
+
+def write_file(file_path, content):
+    full = Path(file_path).expanduser()
+    existed = full.is_file()
+    _save(full, content, newline="")
+    return f"{'Overwrote' if existed else 'Created'} {file_path} ({len(content.splitlines())} lines)"
+
+def _trim(text, keep=200):
+    return text if len(text) <= 2 * keep else f"{text[:keep]}\n…(middle omitted)…\n{text[-keep:]}"
+
+def _trim_argument(value):
+    if isinstance(value, str):
+        return _trim(value)
+    if isinstance(value, list):
+        return [_trim_argument(item) for item in value]
+    if isinstance(value, dict):
+        return {key: _trim_argument(item) for key, item in value.items()}
+    return value
+
+def _trim_item(item):
+    kind = item.get('type')
+    if kind == 'function_call_output':
+        return {**item, 'output': _trim(item['output'])}
+    if item.get('attached'):
+        return {**item, 'content': _trim(item['content'])}
+    if kind == 'function_call' and isinstance(arguments := item.get('arguments'), str):
+        try:
+            return {**item, 'arguments': json.dumps(_trim_argument(json.loads(arguments)), ensure_ascii=False)}
+        except ValueError:
+            return {**item, 'arguments': _trim(arguments)}
+    return item
+
+def _tool_output(call, content):
+    return {"type": "function_call_output", "call_id": call['call_id'], "output": content}
+
+def _last_index(pred, end=None):
+    return next((i for i in reversed(range(len(messages) if end is None else end)) if pred(messages[i])), None)
+
+def _recent_start(items, end, budget):
+    start = end
+    while start and budget > 0:
+        start -= 1
+        budget -= len(json.dumps(items[start], ensure_ascii=False))
+    return start
+
+def _recent_budget():
+    return 4 * _output_budget()
+
+def _start_compact(focus=None):
+    _ensure_context()
+    state.compact_panic = True
+    kept = [m for m in messages if m.get('type') != 'reasoning']
+    recent = _recent_start(kept, len(kept), _recent_budget())
+    messages[:] = [*map(_trim_item, kept[:recent]), *kept[recent:], _user_message(COMPACT_PROMPT)]
+    if focus:
+        messages.append(_user_message(f"Focus of the notes, from the human: {focus}"))
+
+def _modified_files(items):
+    files = dict.fromkeys(f for m in items for f in m.get('modified_files', ()))
+    for m in items:
+        if m.get('type') == 'function_call' and m.get('name') in ('edit', 'write'):
+            with contextlib.suppress(ValueError, TypeError, KeyError):
+                files[json.loads(m['arguments'])['file_path']] = None
+    return list(files)
+
+def _compact_history(hints, keep_recent=True):
+    compact_i = _last_index(lambda m: m.get('content') == COMPACT_PROMPT)
+    request_i = _last_index(lambda m: m.get('human'), compact_i)
+    if request_i is None:
+        request_i = _last_index(lambda m: m.get('role') == 'user', compact_i)
+    request_end = request_i + 1 + bool(messages[request_i + 1].get('attached'))
+    recent = _recent_start(messages, compact_i, _recent_budget() if keep_recent else 0)
+    start = max(request_end, recent)
+    calls = {m['call_id'] for m in messages[start:compact_i] if m.get('type') == 'function_call'}
+    tail = [m for m in messages[start:compact_i] if m.get('type') != 'function_call_output' or m['call_id'] in calls]
+    steers = [m for m in messages[request_end:start] if m.get('steer')]
+    late_steers = [m for m in messages[compact_i:] if m.get('steer')]
+    files = _modified_files(messages[:compact_i])
+    note = ("[The conversation was compacted. Kept: your memory hints (in the system prompt), the human's last request "
+            "and later instructions, and your most recent messages, which follow.]")
+    if files:
+        note += "\nFiles you changed with edit or write in this conversation:\n" + "\n".join(files)
+    state.memory_hints = hints
+    _replace_conversation([_user_message(note, modified_files=files), *messages[request_i:request_end], *steers, *tail, *late_steers])
+
+def leave_memory_hints(hints):
+    # Persist first, then update this process; a failed write must not clear the message history
+    _save(HINT_FILE, hints)
+    _compact_history(hints)
+    return "Memory hints saved and conversation history cleared. Only the last exchange was kept."
+
+tool_executors = {"run_command": run_command, "edit": edit_file, "write": write_file, "leave_memory_hints": leave_memory_hints}
+
+_ARG_TYPES = {"string": (str,), "number": (int, float), "boolean": (bool,), "array": (list,)}
+
+def _offered_tools():
+    return [*TOOLS, memory_hints_schema] if state.compact_panic else TOOLS
+
+def _type_label(param):
+    if props := param.get("items", {}).get("properties"):
+        return f"{param['type']} of {{{', '.join(props)}}}"
+    return param["type"]
+
+def _validate_tool_args(name, args, schema):
+    params, required = schema["properties"], schema["required"]
+    if not isinstance(args, dict):
+        raise ValueError(f"{name}: arguments must be an object")
+    normalized = {key: value for key, value in args.items() if value is not None}
+    problems = []
+    for key, value in normalized.items():
+        if key not in params:
+            problems.append(f"unknown argument {key}")
+            continue
+        if type(value) not in _ARG_TYPES[params[key]["type"]]:
+            problems.append(f"{key} must be {_type_label(params[key])}")
+    problems.extend(f"missing {key}" for key in required if key not in normalized)
+    if problems:
+        takes = ", ".join(f"{k} ({_type_label(p)}{', required' if k in required else ''})" for k, p in params.items())
+        raise ValueError(f"{name}: {'; '.join(problems)}. {name} takes: {takes}")
+    return normalized
+
+def _edit_shapes(args):
+    edits = args.pop("edits", None)
+    if isinstance(edits, str):
+        with contextlib.suppress(ValueError):
+            edits = json.loads(edits)
+    if isinstance(edits, dict):
+        edits = [edits]
+    if (edits is None or isinstance(edits, list)) and any(k in args for k in _EDIT_PROPERTIES):
+        edits = [*(edits or []), {k: args.pop(k) for k in _EDIT_PROPERTIES if k in args}]
+    return args if edits is None else {**args, "edits": edits}
+
+def _tool_args(name, args):
+    schemas = {tool["name"]: tool["parameters"] for tool in _offered_tools()}
+    if name not in schemas:
+        raise ValueError(f"there is no tool named {name}; the tools are {', '.join(schemas)}")
+    if name == "edit" and isinstance(args, dict):
+        args = _edit_shapes(args)
+    args = _validate_tool_args(name, args, schemas[name])
+    if name == "edit":
+        if not args["edits"]:
+            raise ValueError(f"edit: edits must be a nonempty {_type_label(schemas[name]['properties']['edits'])}")
+        args["edits"] = [_validate_tool_args(f"edit.edits[{i}]", entry, _EDIT_ITEM)
+                         for i, entry in enumerate(args["edits"], 1)]
+    return args
+
+def clean_input(text):
+    return re.sub(r'[\ud800-\udfff\x00-\x08\x0b\x0c\x0e-\x1f\x7f]', '', text)
+
+def _attach(token, full):
+    if os.path.isdir(full):
+        print(_dim(f"  attached {token} (directory)"))
+        names = sorted(os.listdir(full))
+        lines = [n + "/" if os.path.isdir(os.path.join(full, n)) else n for n in names[:200]]
+        more = [f"...{len(names) - 200} more entries not shown"] if len(names) > 200 else []
+        return f'<dir path="{token}">\n' + "\n".join(lines + more) + "\n</dir>"
+    if not os.path.isfile(full):
+        _notice(f"{token} is not a regular file; not attached")
+        return None
+    _ensure_context()
+    keep = _output_budget()
+    with open(full, "rb") as f:
+        data = f.read(keep + 1)
+    if b"\0" in data[:8192]:
+        _notice(f"{token} looks binary; not attached")
+        return None
+    lines = data.decode("utf-8", "replace").removesuffix("\n").split("\n") if data else []
+    if cut := len(data) > keep:
+        # The last line read is incomplete; a first line longer than the budget is clipped instead
+        if len(lines) > 1:
+            lines.pop()
+        else:
+            lines[0] = lines[0][:keep - 8]
+    shown = bisect.bisect_right(list(itertools.accumulate(len(line) + 8 for line in lines)), keep)
+    body = _numbered(lines, 0, shown)
+    if truncated := cut or shown < len(lines):
+        body += f"\n[truncated after line {shown}; read the rest in line ranges: {READ_RANGE_HINT}]"
+    print(_dim(f"  attached {token} ({shown} lines{', truncated' if truncated else ''})"))
+    return f'<file path="{token}">\n{body}\n</file>'
+
+def _attachments(text):
+    blocks, paths, seen = [], [], set()
+    for m in _AT_RE.finditer(text):
+        token = m[1] if m[2] else m[3]
+        if not token or not (resolved := _resolve_at_path(token, quoted=bool(m[2]))):
+            continue
+        token, full = resolved
+        if (real := os.path.realpath(full)) in seen:
+            continue
+        seen.add(real)
+        try:
+            block = _attach(token, full)
+        except OSError as e:
+            _notice(f"cannot attach {token}: {e}")
+            continue
+        if block:
+            blocks.append(clean_input(block))
+            paths.append(token)
+    return [_user_message("The human referenced these paths with @:\n\n" + "\n\n".join(blocks), attached=paths)] if blocks else []
+
+def _build_request_body(messages, **options):
+    items = [{k: v for k, v in message.items() if k not in ("human", "steer", "modified_files", "attached")}
+             for message in messages]
+    return json.dumps({"model": EVA_MODEL_NAME, "input": items, "store": False, **options}).encode()
+
+def _reply_text(items):
+    return "".join(part.get('text', '') for item in items if item.get('type') == 'message'
+                   for part in item.get('content') or [])
+
+def _repeats_itself(text, added, m=1000):
+    for n in range(max(2 * m, ((len(text) - added) // m + 1) * m), len(text) + 1, m):
+        tail = text[n - m:n]
+        # If text[:n] ends with a unit repeated twice, the unit is at least m long,
+        # so tail also ends where the first copy ends; only those positions need checking
+        start = n - m - n // 2
+        p = text.rfind(tail, start, n - m)
+        while p != -1:
+            unit_len = n - m - p
+            if text.startswith(text[n - unit_len:n], n - 2 * unit_len):
+                return True
+            p = text.rfind(tail, start, p + m - 1)
+    return False
+
+_REPLY_CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+_FENCE_RE = re.compile(r" {0,3}(`{3,}|~{3,})(.*)")
+_HEADING_RE = re.compile(r" {0,3}#{1,6}(?=[ \t]|$)")
+_LIST_OR_QUOTE_RE = re.compile(r"[ \t]*(?:>+|(?:[-*+]|[0-9]+[.)])(?=[ \t]|$))")
+_INLINE_RE = re.compile(
+    r"\\[\\`*_\[\]]"
+    r"|(?P<ticks>`+)(?!`)(?P<code>.+?)(?<!`)(?P=ticks)(?!`)|`+"
+    r"|(?P<link>\[(?:\\.|[^\[\]\\`])+\]\((?:\\.|[^()\\`\s])+\))"
+    r"|(?<!\w)__\w+__(?=\.\w)"  # Preserve dotted Python names such as __init__.py.
+    r"|(?<![\w/])(?P<em>[*_]{1,3})(?=\S)(?P<inner>.+?)(?<=\S)(?P=em)(?![\w/])"
+)
+_EMPHASIS_ATTRS = ("", "3", "1", "1;3")
+_CODE_COLOR = "33"
+
+def _style(text, attrs="", color="", *, dim):
+    sgr = ";".join(filter(None, (f"3;{_GRAY if '1' in attrs else _FAINT_GRAY}" if dim else color, attrs)))
+    return _paint(text, sgr, color=True) if text and sgr else text
+
+def _inline(text, paint, bold=False, italic=False):
+    attrs, parts, end = _EMPHASIS_ATTRS[2 * bold + italic], [], 0
+    for match in _INLINE_RE.finditer(text):
+        parts.append(paint(text[end:match.start()], attrs))
+        if (code := match["code"]) is not None:
+            if code.startswith(" ") and code.endswith(" ") and code.strip(" "):
+                code = code[1:-1]
+            parts.append(paint(code, attrs, _CODE_COLOR))
+        elif match["link"]:
+            parts.append(paint(match[0], ";".join(filter(None, (attrs, "4"))), "34"))
+        elif em := match["em"]:
+            parts.append(_inline(match["inner"], paint, bold or len(em) > 1, italic or len(em) != 2))
+        else:
+            parts.append(paint(match[0], attrs))
+        end = match.end()
+    parts.append(paint(text[end:], attrs))
+    return "".join(parts)
+
+def _highlight_markdown_line(line, fence, dim):
+    paint = partial(_style, dim=dim)
+    marker = _FENCE_RE.match(line)
+    if fence:
+        if marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence) and not marker[2].strip():
+            fence = None
+        return paint(line, color=_CODE_COLOR), fence
+    if marker and (marker[1][0] == "~" or "`" not in marker[2]):
+        return paint(line, color=_CODE_COLOR), marker[1]
+    if _HEADING_RE.match(line):
+        return paint(line, "1", "36"), None
+
+    prefix = ""
+    if marker := _LIST_OR_QUOTE_RE.match(line):
+        prefix, line = paint(marker[0], color="36"), line[marker.end():]
+    return prefix + _inline(line, paint), None
+
+def _wrap_styled(text, width):
+    if not text:
+        return []
+    rows = [row for line in text.replace("\t", "    ").split("\n") for row in _wrap_text(line, 0, width)[0]]
+    # Restore the style on each row so it can be drawn independently.
+    style = ""
+    for i, row in enumerate(rows):
+        start_style = style
+        for match in _ANSI_RE.finditer(row):
+            style = "" if match[1] == "0" else match[0]
+        rows[i] = start_style + row + (_RESET if style else "")
+    return rows
+
+def _wrap_reply(text):
+    lines = []
+    for line in text.replace("\t", "    ").split("\n"):
+        rows, starts = _wrap_text(line, 2, _term_width())
+        # Let the terminal soft-wrap within words so long URLs and paths copy intact.
+        lines.append(rows[0] + "".join(("\n" if line[start - 1].isspace() else "") + row
+                                       for row, start in zip(rows[1:], starts[1:])))
+    return "\n".join(lines)
+
+def _table_cells(line):
+    row = re.sub(r"(?<!\\)\|$", "", line.strip().removeprefix("|"))
+    return [cell.strip().replace("\\|", "|") for cell in re.split(r"(?<!\\)\|", row)]
+
+def _may_be_table_row(line):
+    return "|" in line and not any(block.match(line) for block in (_FENCE_RE, _HEADING_RE, _LIST_OR_QUOTE_RE))
+
+def _continues_table(table, line):
+    if len(table) > 1:
+        return _may_be_table_row(line)
+    cells = _table_cells(line)
+    return len(cells) == len(_table_cells(table[0])) and all(re.fullmatch(r":?-+:?", cell) for cell in cells)
+
+def _style_cell(text, highlight, dim, bold=False):
+    """Return the styled text, its width and the width of its longest word"""
+    if highlight:
+        text = _inline(text, partial(_style, dim=dim), bold)
+    return text, _text_width(text), max(map(_text_width, text.split()), default=0)
+
+def _wrap_cell(text, width):
+    return [f" {row}{' ' * (width - _text_width(row))} " for row in _wrap_styled(text, width) or [text]]
+
+def _render_table(lines, width, highlight, dim):
+    """Draw header, delimiter and body lines as a box with wrapped cells; [] if width is too narrow"""
+    header, _, *body = map(_table_cells, lines)
+    n, indent = len(header), re.match(r"\s*", lines[0])[0]
+    room = width - _text_width(indent) - 3 * n - 1
+    if room < 2 * n:
+        return []
+    rows = [header, *([*row[:n - 1], " | ".join(row[n - 1:]), *[""] * (n - 1 - len(row))] for row in body)]
+    rows = [[_style_cell(cell, highlight, dim, i == 0) for cell in row] for i, row in enumerate(rows)]
+    widths, floors = [], []
+    for column in zip(*rows):
+        _, lengths, words = zip(*column)
+        widths.append(min(room, max(1, *lengths)))
+        floors.append(min(30, max(2, *words)))
+    while sum(widths) > room:
+        widths[max(range(n), key=lambda i: (widths[i] > floors[i], widths[i]))] -= 1
+
+    paint = partial(_style, dim=dim) if highlight else str
+    bar = paint("│")
+    top, middle, bottom = (indent + paint(left + cross.join("─" * (w + 2) for w in widths) + right)
+                           for left, cross, right in ("┌┬┐", "├┼┤", "└┴┘"))
+    drawn = []
+    for row in rows:
+        drawn.append(middle if drawn else top)
+        for parts in itertools.zip_longest(*(_wrap_cell(cell, w) for (cell, *_), w in zip(row, widths))):
+            drawn.append(indent + bar + bar.join(part or " " * (w + 2) for part, w in zip(parts, widths)) + bar)
+    return [*drawn, bottom]
+
+class _MarkdownOutput:
+    def __init__(self, busy, highlight):
+        self.busy, self.highlight, self.region = busy, highlight, _Region()
+        self.pending, self.table, self.fence, self.dim, self.drawn = "", [], None, None, 0.0
+        self.printed = False
+
+    def _line(self, line):
+        if not (self.printed or self.table or line.strip()):
+            return ""
+        continues = self.table and _continues_table(self.table, line)
+        flushed = "" if continues else self._flush_table()
+        if continues or not self.fence and _may_be_table_row(line):
+            self.table.append(line)
+            return flushed
+        fence = self.fence
+        styled, self.fence = _highlight_markdown_line(line, fence, self.dim)
+        return flushed + self._commit(styled if self.highlight else line, wrap=not (fence or self.fence))
+
+    def _layout(self, text, wrap=True):
+        indent = "  " if self.dim else ""
+        lead = indent if self.printed else THINKING_PROMPT if self.dim else EVA_PROMPT
+        return lead + (_wrap_reply(text) if wrap else text).replace("\n", "\n" + indent)
+
+    def _commit(self, text, wrap=True):
+        text = self._layout(text, wrap) + "\n"
+        self.printed = True
+        return text
+
+    def _draw_table(self, lines):
+        if len(lines) > 1 and (rows := _render_table(lines, _term_width() - 2, self.highlight, self.dim)):
+            return ("" if self.printed else "\n") + "\n".join(rows)
+        return "\n".join(_style_cell(line, self.highlight, self.dim)[0] for line in lines)
+
+    def _flush_table(self):
+        table, self.table = self.table, []
+        return self._commit(self._draw_table(table)) if table else ""
+
+    def _draw_preview(self):
+        if self.table and _continues_table(self.table, self.pending):
+            preview = self._draw_table([*self.table, self.pending])
+        else:
+            columns, rows = _term_size()
+            line = self.pending[-columns * rows:]
+            if self.highlight:
+                line = _style(line, color=_CODE_COLOR if self.fence else "", dim=self.dim)
+            preview = "\n".join(filter(None, (self._draw_table(self.table), line)))
+        return self._layout(preview) if preview.strip() else preview
+
+    def _write(self, text):
+        if not text and (self.table or self.pending) and time.monotonic() - self.drawn < 0.05:
+            return
+        preview = self._draw_preview()
+        if self.busy:
+            self.busy.write_reply(text, preview)
+        else:
+            rows = _wrap_styled(preview, _term_width())
+            _stream_write(self.region.draw(rows, output=text) if rows else self.region.erase() + text)
+        self.drawn = time.monotonic()
+
+    def emit(self, text, dim=False):
+        if self.dim != dim:
+            self.finish()
+        self.dim = dim
+        *lines, self.pending = (self.pending + _REPLY_CONTROL_RE.sub("", text)).split("\n")
+        self._write("".join(map(self._line, lines)))
+
+    def finish(self):
+        final = (self._line(self.pending) if self.pending else "") + self._flush_table()
+        self.pending, self.fence, self.dim, self.printed = "", None, None, False
+        self._write(final)
+
+class _PlainOutput:
+    def __init__(self, color):
+        self.color, self.dim, self.line_open = color, None, False
+
+    def emit(self, text, dim=False):
+        text = _REPLY_CONTROL_RE.sub("", text)
+        if not (text := text if self.dim == dim else text.lstrip()):
+            return
+        if self.dim != dim:
+            self.finish()
+            _stream_write(THINKING_PROMPT if dim else EVA_PROMPT)
+        _stream_write(_style(text, dim=dim) if self.color else text)
+        self.dim, self.line_open = dim, not text.endswith("\n")
+
+    def finish(self):
+        if self.line_open:
+            _stream_write("\n")
+            self.line_open = False
+
+_REASONING_DELTAS = ('response.reasoning_summary_text.delta', 'response.reasoning_text.delta')
+
+def llm_chat_stream(messages, tools=None):
+    instructions = state.base_instructions
+    if instructions is not None and state.memory_hints:
+        instructions += f"\n\n# Memory hints from {HINT_FILE}\n<memory_hints>\n{state.memory_hints}\n</memory_hints>"
+    reasoning = {"summary": "auto", **({"effort": state.effort} if state.effort else {})}
+    body = _build_request_body(messages, instructions=instructions, reasoning=reasoning, stream=True,
+                               **({"tools": tools} if tools else {}))
+    live = _can_repaint_stdout()
+    highlight = not os.environ.get("NO_COLOR") and (live or "FORCE_COLOR" in os.environ)
+
+    def _once():
+        state.stream_chars, state.partial_reply = 0, []
+        thinking = ""
+        response = None
+        output = _MarkdownOutput(state.busy, highlight) if live else _PlainOutput(highlight)
+        resp = _open_llm(body)
+        try:
+            with resp:
+                for raw_line in resp:
+                    if not raw_line.startswith(b'data: '):
+                        continue
+                    try:
+                        event = json.loads(raw_line[6:])
+                    except ValueError:
+                        continue
+                    kind, delta = event.get('type'), event.get('delta')
+                    if isinstance(delta, str):
+                        state.stream_chars += len(delta)
+
+                    if kind in ('response.completed', 'response.incomplete'):
+                        response = event['response']
+                        break
+                    if kind in ('response.failed', 'error'):
+                        error = (event.get('response') or {}).get('error') or event
+                        raise _RetryableError(f"stream error: {error.get('message') or error}", max_attempts=2)
+
+                    reasoning = delta if kind in _REASONING_DELTAS else ""
+                    if kind == 'response.reasoning_summary_part.added' and event.get('summary_index'):
+                        reasoning = "\n\n"
+                    if reasoning:
+                        output.emit(reasoning, dim=True)
+                        thinking += reasoning
+                        if _repeats_itself(thinking, len(reasoning)):
+                            raise ThinkRepeatError()
+
+                    if kind == 'response.output_item.added' and event['item'].get('type') == 'message' and state.partial_reply:
+                        output.emit("\n\n")
+                        state.partial_reply.append("\n\n")
+                    if kind == 'response.output_text.delta' and delta:
+                        state.partial_reply.append(delta)
+                        output.emit(delta)
+        except (http.client.HTTPException, OSError) as e:
+            if thinking or state.partial_reply:
+                raise _RetryableError(f"stream interrupted after partial output: {e}", max_attempts=2)
+            raise
+        finally:
+            output.finish()
+        if response is None:
+            raise _RetryableError("the stream ended before the reply finished", max_attempts=2)
+        if (response.get('incomplete_details') or {}).get('reason') == 'content_filter':
+            raise LLMError("the provider's content filter stopped the reply")
+        state.partial_reply = []
+        return response
+
+    if state.busy:
+        state.busy.start()
+    return _with_retry(_once)
+
+class _Background(threading.Thread):
+    def __init__(self, fn):
+        super().__init__(daemon=True)
+        self.fn, self.value, self.error, self.done = fn, None, None, False
+        self.start()
+
+    def run(self):
+        try:
+            self.value = self.fn()
+        except BaseException as e:
+            self.error = e
+        self.done = True
+        _TERM.wakeup()
+
+    def result(self):
+        self.join()
+        if self.error is not None:
+            raise self.error
+        return self.value
+
+def _read_or_empty(path):
+    try:
+        return Path(path).read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return ""
+
+def _load_context():
+    global http, ssl, urllib
+    project_context = None if state.chat_only else _Background(_collect_project_context)
+    import http.client, ssl, urllib.error, urllib.request
+    token_cap = detect_model_len()
+    if project_context is not None:
+        state.base_instructions, state.memory_hints = project_context.result()
+    return token_cap
+
+def _ensure_context():
+    if state.token_cap:
+        return
+    try:
+        state.token_cap = state.startup.result() if state.startup is not None else _load_context()
+    except StartupError as e:
+        print(f"\nError: {e}", file=sys.stderr)
+        sys.exit(1)
+    state.startup = None
+
+def save_session(history):
+    import tempfile
+    file = tempfile.NamedTemporaryFile("w", encoding="utf-8", errors="backslashreplace", dir=_eva_dir(), delete=False)
+    try:
+        with file:
+            file.write(json.dumps({"messages": history, "usage": state.last_usage}, ensure_ascii=False, separators=(",", ":")))
+        os.replace(file.name, SESSION_FILE)
+    finally:
+        Path(file.name).unlink(missing_ok=True)
+    state.saved = (history.copy(), state.last_usage)
+    print(_dim(f"  session saved to {_tilde(SESSION_FILE)}"))
+
+def load_session():
+    try:
+        loaded = json.loads(Path(SESSION_FILE).read_text(encoding="utf-8"))
+        history, usage = loaded["messages"], loaded.get("usage")
+        while history and history[-1].get('type') in ('function_call', 'reasoning'):
+            history.pop()
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError, LookupError, TypeError, AttributeError) as e:
+        raise ValueError(f"cannot load the session from {SESSION_FILE}: {type(e).__name__}: {e}") from e
+    state.saved = (history.copy(), usage)
+    return history, usage
+
+def _needs_approval(name):
+    return state.ask and name != "leave_memory_hints"
+
+def _tool_call_text(name, args, status="", ok=None):
+    full, width, changes = _needs_approval(name), _term_width() - 4, []
+    if isinstance(args, str):
+        text = args
+    elif name == "edit":
+        import difflib
+        text = args["file_path"]
+        diffs = (difflib.unified_diff(edit["old_string"].splitlines(), edit["new_string"].splitlines(), lineterm="", n=0)
+                 for edit in args["edits"])
+        changes = [f"{line[0]} {line[1:]}" for diff in diffs for line in list(diff)[2:] if line[0] != "@"]
+        removed, added = ([line for line in changes if line[0] == sign] for sign in "-+")
+        status = f"{_dim(f'+{len(added)} −{len(removed)}')} {status}"
+        if not full:
+            changes = [row for group, verb in ((removed, "removed"), (added, "added")) for row in
+                       (group if len(group) <= 4 else [*group[:3], f"… {len(group) - 3} more {verb}"])]
+    elif name == "write":
+        text, lines = args["file_path"], args["content"].splitlines()
+        changes = [f"+ {line}" for line in lines] if full else []
+        status = f"{_dim(f'{len(lines)} lines')} {status}"
+    else:
+        text = args["command" if name == "run_command" else "hints"]
+    label, text = "$" if name == "run_command" else name, _REPLY_CONTROL_RE.sub("", text)
+    if full:
+        rows = _wrap_styled(text, width - len(label)) or [text]
+    else:
+        first, *more = [line.strip() for line in text.split("\n") if line.strip()] or [""]
+        rows = [_clip(first + " …" * bool(more), width - len(label) - 1 - _text_width(status))]
+    head = _dim(f"{label} {rows[0]}") if ok and name not in ("edit", "write") else f"{_paint(label, '1')} {rows[0]}"
+    rows[0] = f"{_dim('▸')} {head}  {status}"
+    for change in map(partial(_REPLY_CONTROL_RE.sub, ""), changes if full or ok else ()):
+        rows.extend(_paint(row, {"-": "2;31", "+": "32"}.get(change[0], _GRAY))
+                    for row in (_wrap_styled(change, width) if full else [_clip(change, width)]))
+    return "\n    ".join(rows)
+
+def _show_tool_result(name, args, result, elapsed):
+    lines = result.text.strip("\n").splitlines()
+    details = (result.code and _paint(f"exit {result.code}", "31"), not lines and "no output", elapsed >= 1 and _duration(elapsed))
+    status = f"{_paint('✓', '32') if result.ok else _paint('✗', '31')} {_dim(' · '.join(filter(None, details)))}"
+    print(f"  {status}" if isinstance(args, dict) and _needs_approval(name) else _tool_call_text(name, args, status, result.ok))
+    if not result.ok or name not in ("edit", "write"):
+        for line in lines if len(lines) <= 6 else [*lines[:3], f"… {len(lines) - 5} more lines", *lines[-2:]]:
+            print(_tool_output_row(line))
+
+def _tool_output_row(line):
+    return _paint(f"  │ {_clip(line, _term_width() - 4)}", _FAINT_GRAY)
+
+def _stream_reply(tools=None):
+    _ensure_context()
+    start = time.monotonic()
+    response = llm_chat_stream(messages, tools)
+    state.last_usage = usage = response.get('usage')
+    if usage:
+        state.total_tokens += usage['total_tokens']
+        state.total_cached += (usage.get('input_tokens_details') or {}).get('cached_tokens') or 0
+    state.turn_output_tokens += usage['output_tokens'] if usage else state.stream_chars // 4
+    state.turn_llm_seconds += time.monotonic() - start
+    state.stream_chars = 0
+    return response
+
+def _run_tool_call(tc):
+    """Show the call with its result; return the result and whether the user aborted"""
+    name, args = tc['name'], str(tc.get('arguments', ''))
+    started, aborted = time.monotonic(), False
+    try:
+        args = _tool_args(name, json.loads(args))
+        tc['arguments'] = json.dumps(args, ensure_ascii=False)
+        if _needs_approval(name):
+            print(_tool_call_text(name, args))
+        elif state.busy and name == "run_command":
+            limit = f" / {args['timeout']}s" if args.get("timeout") else ""
+            state.busy.header = lambda: _tool_call_text(name, args, _dim(f"{_duration(time.monotonic() - started)}{limit}"))
+        if _needs_approval(name) and not _confirm():
+            result = ToolResult(TOOL_REFUSED, ok=False)
+        elif not isinstance(result := tool_executors[name](**args), ToolResult):
+            result = ToolResult(_fit_tool_output(result))
+    except KeyboardInterrupt:
+        sys.stdout.write("\r")
+        result, aborted = ToolResult(TOOL_ABORTED, ok=False), True
+    except json.JSONDecodeError as e:
+        result = ToolResult(f"Not executed: the arguments are not valid JSON ({e}). "
+                            "Call the tool again with valid JSON arguments.", ok=False)
+    except Exception as e:
+        result = ToolResult(_fit_tool_output(f"Tool execution error: {e}"), ok=False)
+    if state.busy:
+        state.busy.header = None
+    _show_tool_result(name, args, result, time.monotonic() - started)
+    return result, aborted
+
+def _turn_failed(e):
+    print()
+    interrupted = isinstance(e, KeyboardInterrupt)
+    _notice("interrupted" if interrupted else f"LLM call error: {e}", "33" if interrupted else "31")
+
+def _steer():
+    if not state.busy or not (pending := state.busy.take_steering()):
+        return False
+    text = "\n".join(pending)
+    print("\n" + _sent_message(text))
+    messages.extend(_user_message(clean_input(steer), steer=True) for steer in pending)
+    messages.extend({**m, 'steer': True} for m in _attachments(text))
+    return True
+
+OUTPUT_LIMIT_RESULT = ("Not executed: your reply hit the output token limit before this call was complete. "
+                       "Call the tool again with complete arguments, and split large file writes into smaller steps.")
+def agent_single_loop(stop_after_compact=False):
+    nudges, forced_compact = 0, False
+
+    def nudge(content):
+        nonlocal nudges
+        nudges += 1
+        messages.append(_user_message(content))
+
+    def finish_compact():
+        closing = "[End of kept messages.]" if stop_after_compact else "[End of kept messages. Check your task state and continue.]"
+        messages.append(_user_message(closing))
+        return stop_after_compact
+
+    try:
+        _ensure_context()
+        while True:
+            if nudges > 2:
+                _notice("the model keeps replying without a usable answer; stopping", "31")
+                return False
+            _report_jobs()
+            _steer()
+            if not state.compact_panic and state.last_usage and state.last_usage['total_tokens'] >= state.token_cap * COMPACT_THRESH:
+                _notice("context nearly full; asking the model to save memory before compacting")
+                _start_compact()
+            try:
+                response = _stream_reply(_offered_tools())
+            except ThinkRepeatError:
+                _notice(REPEAT_NOTICE)
+                nudge("Your last reply was discarded because its reasoning kept repeating itself. Continue the task without looping.")
+                continue
+            except ContextTooLargeError as e:
+                if m := re.search(r"maximum context length is (\d+)", str(e)):
+                    state.token_cap = min(state.token_cap, int(m.group(1)))
+                if forced_compact:
+                    raise
+                if not state.compact_panic:
+                    _notice("context too large; asking the model to save memory before compacting")
+                    _start_compact()
+                    continue
+                _notice("context still too large while saving memory; compacting with the existing memory hints")
+                _compact_history(state.memory_hints, keep_recent=False)
+                forced_compact = True
+                if finish_compact():
+                    return True
+                continue
+            forced_compact = False
+            items, truncated = response['output'], response.get('status') == 'incomplete'
+            tool_calls = [item for item in items if item.get('type') == 'function_call']
+            if not tool_calls and not _reply_text(items):
+                nudge("Your last reply was empty. Answer again.")
+                continue
+            messages.extend(items)
+            if not tool_calls:
+                if not truncated:
+                    if _steer():
+                        continue
+                    return True
+                messages.append(_user_message("Your reply was cut off by the output token limit. Continue exactly where it stopped."))
+                continue
+            if truncated:
+                messages.extend(_tool_output(tc, OUTPUT_LIMIT_RESULT) for tc in tool_calls)
+                nudge("Your last reply hit the output token limit, so none of its tool calls ran.")
+                continue
+            nudges = 0
+            if messages[-len(items) - 1].get('role') == 'user' or any(_item_text(item) for item in items if item not in tool_calls):
+                print()
+            for i, tc in enumerate(tool_calls):
+                result, aborted = _run_tool_call(tc)
+                if tc['name'] == "leave_memory_hints" and result.ok:
+                    if finish_compact():
+                        return True
+                    break
+                messages.append(_tool_output(tc, clean_input(str(result))))
+                if aborted:
+                    messages.extend(_tool_output(rest, TOOL_ABORTED) for rest in tool_calls[i + 1:])
+                    return False
+    except (KeyboardInterrupt, Exception) as e:
+        _turn_failed(e)
+        return False
+
+def _add_user_turn(text):
+    messages.append(_user_message(text := clean_input(text), human=True))
+    messages.extend(_attachments(text))
+    if state.compact_panic:
+        messages.append(_user_message(COMPACT_PROMPT))
+
+def _replace_conversation(history, usage=None):
+    messages[:] = history
+    state.compact_panic, state.last_usage, state.partial_reply = False, usage, []
+
+def _clear_conversation(*_):
+    _replace_conversation([])
+    print(_dim("  conversation cleared"))
+
+def _undo_turn(*_):
+    if (start := _last_index(lambda m: m.get('human'))) is None:
+        _notice("nothing to undo")
+        return
+    request = messages[start]['content'].partition("\n")[0]
+    _replace_conversation(messages[:start])
+    print(_dim(f"  undid: {_clip(request, _term_width() - 10)}"))
+
+def _resume_session(*_):
+    if (loaded := load_session()) is None:
+        _notice(f"no saved session at {_tilde(SESSION_FILE)}")
+        return
+    _replace_conversation(*loaded)
+    state.autosave = True
+    print(_dim(f"  resumed {len(messages)} messages from {_tilde(SESSION_FILE)}; saving there on exit"))
+
+def _tokens(n):
+    return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n // 1000}k" if n >= 10_000 else f"{n // 100 / 10}k" if n >= 1000 else str(n)
+
+def _duration(seconds):
+    m, s = divmod(int(seconds), 60)
+    return f"{m}m {s:02d}s" if m else f"{s}s"
+
+def _context_used():
+    return min((state.last_usage or {}).get('total_tokens', 0) / (state.token_cap or DEFAULT_CONTEXT_LEN), 1.0)
+
+def _speed():
+    return f"{state.turn_output_tokens / state.turn_llm_seconds:.0f} tok/s" if state.turn_llm_seconds else ""
+
+def _prompt_status():
+    t, cap, p = (state.last_usage or {}).get('total_tokens', 0), state.token_cap, _context_used()
+    jobs = _jobs_label()
+    left = (f"ctx {'█' * int(p * 20):░<20} {f'{p:.0%}' if cap else '…'} · {_tokens(t)}/{_tokens(cap) if cap else '…'}"
+            f" · {_tokens(state.total_cached)} cached · {_tokens(state.total_tokens)} total")
+    right = " · ".join(filter(None, (jobs, _speed(), time.strftime('%m/%d %H:%M'))))
+    width = _term_width()
+    status = _clip(f"{left} {'─' * (width - _text_width(left + right) - 2)} {right}", width)
+    return _dim(status.replace(jobs, _paint(jobs, "33"), 1) if jobs else status)
+
+def _prompt_user(queued="", draft=""):
+    print()
+    if queued:
+        print(_sent_message(queued))
+        return queued.strip()
+    return read_input(draft).strip()
+
+def _compact(focus, turn):
+    if _last_index(lambda m: m.get('role') == 'user') is None:
+        _notice("nothing to compact")
+        return
+    _start_compact(focus)
+    return turn(stop_after_compact=True)
+
+def _run_goal(task, turn):
+    if not task:
+        _notice("usage: /goal <task>")
+        return
+    _add_user_turn(f"{task}\n\n[The human is away. Work until the task is complete and verified, then output {GOAL_MARKER}.]")
+    while turn():
+        if GOAL_MARKER in _reply_text(messages[-1:]):
+            return
+        if not _await_jobs():
+            messages.append(_user_message(f"[{GOAL_MARKER} not found; continue the task.]"))
+    _notice("LLM call failed or was interrupted; aborting the goal task", "31")
+    return False
+
+def _item_text(item):
+    kind = item.get('type')
+    if kind == 'message':
+        return _reply_text([item])
+    if kind == 'reasoning':
+        return "\n\n".join(f"∴ {part['text']}" for key in ('summary', 'content') for part in item.get(key) or [])
+    if kind == 'function_call':
+        if item['name'] == 'run_command':
+            with contextlib.suppress(ValueError, TypeError, KeyError):
+                return f"$ {json.loads(item['arguments'])['command']}"
+        return f"{item['name']} {item['arguments']}"
+    if kind == 'function_call_output':
+        return item['output']
+    if paths := item.get('attached'):
+        return f"[attached] {', '.join(paths)}"
+    return f"[user] {item['content']}"
+
+def _open_in_editor(text):
+    if not _INTERACTIVE:
+        print(text)
+        return
+    subprocess.run(_editor_command("-"), input=text, encoding="utf-8", errors="replace")
+
+def _job_text(job):
+    status = "running for" if job.ended is None else f"{job.status} after"
+    elapsed = _duration((job.ended or time.monotonic()) - job.started)
+    try:
+        output = Path(job.log).read_bytes().decode(_OUTPUT_ENCODING, "replace")
+    except OSError as e:
+        output = f"[cannot read the log: {e}]"
+    output = "\n".join(map(_last_frame, output.rstrip("\n").split("\n")))
+    return f"# PID {job.proc.pid} {status} {elapsed} · {job.log}\n$ {job.command}\n\n{output}"
+
+def _view_jobs(*_):
+    with _JOBS_LOCK:
+        jobs = list(_JOBS)
+    if not jobs:
+        _notice("no background commands")
+        return
+    _open_in_editor("\n\n".join(map(_job_text, jobs)))
+
+def _view_last_turn(*_, inspect=False):
+    # A failed chat turn is removed from messages, so its partial reply stands alone.
+    items = [] if state.chat_only and state.partial_reply else messages.copy()
+    start = max((i for i, m in enumerate(items) if m.get('human')), default=-1)
+    parts = (_item_text(item) for item in items[start + 1:]
+             if inspect or (item.get('type') == 'message' and item.get('role', 'assistant') == 'assistant'))
+    text = "\n\n".join(filter(None, (*parts, "".join(state.partial_reply))))
+    if not text:
+        _notice("no agent response yet")
+        return
+    if inspect:
+        _open_in_editor(text)
+        return
+    if not _TTY:
+        print(text)
+        return
+    try:
+        subprocess.run(["glow", "--width", str(_term_width()), "-"], input=_REPLY_CONTROL_RE.sub("", text),
+                       encoding="utf-8", errors="replace", check=True)
+    except (OSError, subprocess.CalledProcessError) as e:
+        _notice(f"Glow failed ({e}). Showing Markdown.")
+        print(text)
+
+SLASH_COMMANDS = {
+    "/clear": ("start a new conversation", _clear_conversation),
+    "/compact": ("save memory, then compact the conversation; /compact <focus> steers the notes", _compact),
+    "/glow": ("render the last turn's assistant messages with Glow", _view_last_turn),
+    "/goal": ("run a task until the model reports it finished", _run_goal),
+    "/inspect": ("open the last turn in $EDITOR", partial(_view_last_turn, inspect=True)),
+    "/jobs": ("open background commands and their output in $EDITOR", _view_jobs),
+    "/resume": (f"load the session from {_tilde(SESSION_FILE)} and save it there on exit", _resume_session),
+    "/save": (f"save the session to {_tilde(SESSION_FILE)}", lambda *_: save_session(messages)),
+    "/undo": ("remove the last request and everything after it from the conversation", _undo_turn),
+}
+
+_BUSY_VIEWS = {name: SLASH_COMMANDS[name][1] for name in ("/inspect", "/jobs")}
+
+def _merge_queue(queued, draft):
+    return "\n".join(filter(None, [*queued, draft]))
+
+def _take_request(queued):
+    n = next((i for i, q in enumerate(queued) if q.lstrip().startswith("/")), len(queued)) or 1
+    text = "\n".join(queued[:n])
+    del queued[:n]
+    return text
+
+def _parse_command(text):
+    match = re.match(r"(/\w+)(?:\s+|$)", text)
+    if not match or not (command := SLASH_COMMANDS.get(match[1])):
+        return None
+    return command[1], text[match.end():].strip()
+
+def human_loop(user_ask, turn, queued):
+    last_interrupt, draft, wake = -EXIT_CONFIRM_WINDOW, "", False
+    busy_ui = not user_ask and _INTERACTIVE and _TERM.usable and _can_repaint_stdout()
+    if not user_ask and sys.stdin.isatty():
+        state.startup = _Background(_load_context)
+    try:
+        while True:
+            try:
+                if wake:
+                    text = ""
+                elif user_ask:
+                    text = user_ask
+                elif queued:
+                    text = _prompt_user(queued=_take_request(queued))
+                else:
+                    text, draft = _prompt_user(draft=draft), _Editor.unstash()
+            except JobsFinished as e:
+                text, draft, wake = "", e.args[0], True
+            except KeyboardInterrupt:
+                if IS_WINDOWS or _TERM.usable or time.monotonic() - last_interrupt < EXIT_CONFIRM_WINDOW:
+                    raise
+                last_interrupt = time.monotonic()
+                print()
+                _notice(EXIT_CONFIRM_HINT, "2")
+                continue
+            handler, args = _parse_command(text) or (None, None)
+            state.busy, ok = Busy(queued, draft) if busy_ui else None, False
+            started, tokens = time.monotonic(), state.total_tokens
+            state.turn_output_tokens, state.turn_llm_seconds = 0, 0.0
+            try:
+                if handler:
+                    ok = handler(args, turn)
+                elif text or wake:
+                    if text:
+                        _add_user_turn(text)
+                    ok = turn()
+            except KeyboardInterrupt:
+                _notice("interrupted")
+            except Exception as e:
+                _notice(f"error: {e}", "31")
+            finally:
+                if state.busy:
+                    state.busy.stop()
+                    queued[:0] = state.busy.steering
+                    draft, state.busy = state.busy.editor.text, None
+            if state.total_tokens != tokens:
+                print(_dim(f"\n  took {_duration(time.monotonic() - started)} · {time.strftime('%m/%d %H:%M')}"))
+            if ok is False:
+                queued, draft = [], _merge_queue(queued, draft)
+            wake = False
+            if ok is True and (user_ask or not _TERM.usable):
+                try:
+                    wake = _await_jobs()
+                except KeyboardInterrupt:
+                    _notice("interrupted")
+                if wake:
+                    continue
+            if user_ask:
+                if ok is not False:
+                    reply = _reply_text([m for m in messages if m.get('type') == 'message'][-1:])
+                    print(reply.replace(GOAL_MARKER, "").strip(), file=sys.__stdout__)
+                return int(ok is False)
+    except (KeyboardInterrupt, EOFError):
+        if IS_WINDOWS:
+            # Ctrl+C can make input() raise EOFError just before its KeyboardInterrupt arrives
+            with contextlib.suppress(KeyboardInterrupt):
+                time.sleep(0.1)
+        else:
+            print(file=_TERM.out)
+        return int(bool(user_ask))
+    except Exception as e:
+        _notice(f"main loop error: {e}", "31")
+        return 1
+    finally:
+        _report_jobs()
+
+def _chat_turn():
+    try:
+        messages.extend(_stream_reply()['output'])
+    except ThinkRepeatError:
+        _notice(REPEAT_NOTICE)
+    except (KeyboardInterrupt, Exception) as e:
+        _turn_failed(e)
+    else:
+        return True
+    del messages[_last_index(lambda m: m.get('human')):]
+    return False
+
+def _print_banner(session=""):
+    bar, dot = _paint("▌", "35"), _dim("·")
+    mode = _dim("chat only") if state.chat_only else _paint("yolo", "31") if not state.ask else ""
+    rows = [f"  {bar} {_paint('EVA', _EVA_COLOR)} {dot} {EVA_MODEL_NAME} ({state.effort or 'default'})"
+            + (f" {dot} {mode}" if mode else "")]
+    if not state.chat_only:
+        suffix = " " + _dim(f"({session})") if session else ""
+        rows.append(f"  {bar} {_paint(_tilde(PROJECT_DIR), _CODE_COLOR)}{suffix}")
+    width = min(_term_width(), max(map(_text_width, rows)))
+    if width > 2:
+        rows.append(_dim("  " + "─" * (width - 2)))
+    print("\n" + "\n".join(rows))
+
+def main():
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    parser = argparse.ArgumentParser(description="Hello human, I am EVA")
+    parser.add_argument("-a", "--ask", action="store_true", help="ask for confirmation before every command")
+    parser.add_argument("-c", "--chat", action="store_true", help="chat only: no tools, no system prompt, no command execution")
+    parser.add_argument("-p", "--print", metavar="PROMPT", help="run EVA once on a single user request and print only its final reply; "
+                                                             "'/goal <task>' loops until the task is complete")
+    parser.add_argument("-r", "--resume", action="store_true", help=f"load the session from and save it to {SESSION_FILE}")
+    parser.add_argument("-e", "--effort", metavar="LEVEL",
+                        help="reasoning effort, such as none, minimal, low, medium, high or xhigh (default: the server's)")
+    parser.add_argument("text", nargs=argparse.REMAINDER, help="first message of an interactive chat; implies --chat")
+    args = parser.parse_args()
+    if args.print and args.text:
+        parser.error("quote the --print PROMPT")
+    args.chat |= bool(args.text)
+    state.ask, state.chat_only, state.effort = args.ask, args.chat, args.effort
+    if POWERSHELL:
+        os.environ["POWERSHELL_OUTPUT_ENCODING"] = "utf-8"
+    if args.print:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if args.chat:
+        del SLASH_COMMANDS["/compact"]
+    session_label = ""
+    if args.resume:
+        try:
+            loaded = load_session()
+        except ValueError as e:
+            print(f"Error: {e}\nFix or move it before resuming.", file=sys.stderr)
+            return 1
+        session_path = Path(SESSION_FILE).relative_to(PROJECT_DIR).as_posix()
+        session_label = f"session at {session_path}"
+        if loaded is not None:
+            _replace_conversation(*loaded)
+            session_label = f"session resumed from {session_path}, {(os.path.getsize(SESSION_FILE) + 999) // 1000:,} KB"
+        state.autosave = True
+    _print_banner(session_label)
+    try:
+        return human_loop(args.print, _chat_turn if args.chat else agent_single_loop, args.text and [" ".join(args.text)])
+    finally:
+        if state.autosave and (messages, state.last_usage) != state.saved:
+            save_session(messages)
+
+if __name__ == "__main__":
+    with _console_mode(_TERM.out or sys.stdout, enable=_ENABLE_VIRTUAL_TERMINAL_PROCESSING) as vt_output:
+        _VT_OUTPUT = not IS_WINDOWS or vt_output
+        if not IS_WINDOWS:
+            for exit_signal in (signal.SIGHUP, signal.SIGTERM):
+                signal.signal(exit_signal, lambda signum, _: sys.exit(128 + signum))
+        sys.exit(main())

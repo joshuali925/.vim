@@ -1,9 +1,12 @@
 # https://raw.githubusercontent.com/junegunn/fzf/HEAD/shell/key-bindings.bash
 # commit: d282a1649d7d953f028306f13d6616958f3fd1f3
 
+__fzf_cd_select() {
+  FZF_DEFAULT_COMMAND=${FZF_ALT_C_COMMAND:-} FZF_DEFAULT_OPTS=$(__fzf_defaults "--reverse --walker=dir,follow,hidden --scheme=path" "${FZF_ALT_C_OPTS-} +m") FZF_DEFAULT_OPTS_FILE='' $(__fzfcmd)
+}
 __fzf_cd_widget() {
   local dir
-  dir=$(FZF_DEFAULT_COMMAND=${FZF_ALT_C_COMMAND:-} FZF_DEFAULT_OPTS=$(__fzf_defaults "--reverse --walker=dir,follow,hidden --scheme=path" "${FZF_ALT_C_OPTS-} +m") FZF_DEFAULT_OPTS_FILE='' $(__fzfcmd)) || return
+  dir=$(__fzf_cd_select) || return
   if [[ -n $READLINE_LINE ]]; then
     printf -v dir '%q ' "$dir"
     READLINE_LINE=${READLINE_LINE:0:READLINE_POINT}$dir${READLINE_LINE:READLINE_POINT}

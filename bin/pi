@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+source ~/.vim/bin/_install_from_github.sh
+if [[ -z $BIN_INIT ]] && [[ ! -x $HOME/.local/bin/pi ]]; then
+  BIN_INIT=1 pi install npm:pi-token-speed || true
+  BIN_INIT=1 pi install npm:pi-powerline-footer || true
+  BIN_INIT=1 pi install npm:pi-input-history || true  # after powerline to keep its keymapping
+  BIN_INIT=1 pi install npm:pi-web-access || true
+  BIN_INIT=1 pi install npm:pi-goal-x || true
+fi
+run-if-exists "$0" "$@"
+detect-env
+
+case $PLATFORM:$ARCHITECTURE in
+  linux:x86_64) name=linux-x64 command=pi-start ;;
+  linux:arm64) name=linux-arm64 command=pi-start ;;
+  darwin:arm64) name=darwin-arm64 command=pi ;;
+  *) echo "package not found for '${0##*/}' on $PLATFORM $ARCHITECTURE, exiting.." >&2; exit 1 ;;
+esac
+
+[[ -d ~/.pi/pi-bolt ]] && command mv -v ~/.pi/pi-bolt "$HOME/config-backup/pi-bolt.backup_$(date +%s)"
+mkdir -p ~/.local/bin ~/.pi/pi-bolt
+curl -L -o- "https://github.com/opensec-git/Pi-Bolt/releases/latest/download/pi-bolt-$name-jit.tar.gz" | tar xz -C ~/.pi/pi-bolt --strip-components=1
+ln -srvf ~/.pi/pi-bolt/$command ~/.local/bin/pi || ln -svf ~/.pi/pi-bolt/$command ~/.local/bin/pi
+
+run-if-exists "$0" "$@"

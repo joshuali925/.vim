@@ -1,10 +1,11 @@
 ---
 name: minimize
-description: Minimize a file, path, or diff to maximum information density.
-disable-model-invocation: true
+description: Rewrite a file, path, or diff to maximum information density in this repo's style. Reuses shared code, inlines single-use helpers and locals, flattens nesting with guard clauses, and drops redundant comments, flags and error handling. Use when the user asks to minimize, compact, condense, or tighten code, or to make it denser or shorter without changing behavior.
 ---
 
-Minimize the given file, path, or diff. Maximize the information density to match this repo's style:
+Minimize the given file, path, or diff. Maximize the information density to match this repo's style.
+
+For a file or path, you own the code. Restructure it freely, beyond line-level edits, to avoid hacks, workarounds, improve performance and maintainability. For a diff, change only the lines the diff touches.
 
 - Extract and reuse shared code; delete the duplicates.
 - Inline single-use helpers and single-use locals; flatten call layers.

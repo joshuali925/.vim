@@ -137,6 +137,8 @@ if has('gui_running')
   set guioptions=Mgt
   set guicursor+=a:blinkon0
   silent! set guifont=Consolas:h12:cANSI
+elseif !has('win32') && !has('win32unix')
+  let s:use_osc52=1
 endif
 let &t_SI .= "\<Esc>[6 q"  " cursor shape
 let &t_EI .= "\<Esc>[2 q"
@@ -157,11 +159,8 @@ let g:netrw_preview = 1
 let g:netrw_alto = 0
 let g:netrw_winsize = 20
 let g:netrw_liststyle = 3
-let g:osc52_force_avail = 1
-let g:osc52_disable_paste = 1
 let g:markdown_fenced_languages = [ 'javascript', 'js=javascript', 'ts=typescript', 'tsx=typescriptreact', 'json=jsonc', 'html', 'python', 'bash=sh' ]
 let g:terminal_ansi_colors = ['#1d202f', '#f7768e', '#9ece6a', '#e0af68', '#7aa2f7', '#bb9af7', '#7dcfff', '#a9b1d6', '#717993', '#f7768e', '#9ece6a', '#e0af68', '#7aa2f7', '#bb9af7', '#7dcfff', '#c0caf5']  " override ansi colors for terminal
-let s:clip = '<Cmd>if ($SSH_CLIENT != "" <bar><bar> v:clipmethod ==# "none") && &clipmethod !~ "osc52" <bar> packadd osc52 <bar> set clipmethod^=osc52 <bar> endif<CR>'
 let g:dot_vim_dir=expand('<sfile>:p:h')
 let g:RooterCmd = 'Gcd'
 
@@ -391,12 +390,19 @@ onoremap ia <Cmd>call plugins#angry#list(',', 1, 0, v:count1)<CR>
 xnoremap <silent> ia :<C-u>call plugins#angry#list(',', 1, 0, v:count1, visualmode())<CR>
 onoremap aa <Cmd>call plugins#angry#list(',', 1, 1, v:count1)<CR>
 xnoremap <silent> aa :<C-u>call plugins#angry#list(',', 1, 1, v:count1, visualmode())<CR>
-execute 'nnoremap <leader>y ' . s:clip . '"+y'
-execute 'xnoremap <leader>y ' . s:clip . '"+y'
-execute 'nnoremap <leader>Y ' . s:clip . '"+y$'
+if !exists('s:use_osc52')
+  nnoremap <leader>y "+y
+  xnoremap <leader>y "+y
+  nnoremap <leader>Y "+y$
+else
+  nnoremap <expr> <leader>y plugins#oscyank#OSCYankOperator()
+  nmap <leader>yy <leader>y_
+  nmap <leader>Y <leader>y$
+  xnoremap <leader>y :<C-u>call plugins#oscyank#OSCYankVisual()<CR>
+endif
 nmap yc "xyygcc"xp
 if $SSH_CLIENT != ''
-  execute 'nnoremap gx ' . s:clip . '<Cmd>call setreg("+", expand("<cfile>"))<CR>'
+  nnoremap gx <Cmd>call system('y', expand('<cfile>'))<CR>
 endif
 tnoremap <C-u> <C-\><C-n>
 tnoremap <C-h> <Cmd>call plugins#tmux_navigator#navigate('h')<CR>
